@@ -150,7 +150,12 @@ cluster:
 	@echo "--- nodes ---"
 	@$(RABBIT) rabbitmqctl -q cluster_status 2>/dev/null 		| awk '/Running Nodes/{on=1;next} on&&/^rabbit@/{print} on&&/^[A-Z]/{exit}' || true
 	@echo "--- queue leaders and members ---"
-	@$(RABBIT) rabbitmqctl list_queues name leader members 2>/dev/null | grep -v '^Listing'
+	@# A queue with fewer members than there are nodes replicates to fewer nodes than
+	@# you think, and nothing else will tell you: it is a normal quorum queue that
+	@# happens to have one copy. Membership is fixed when the queue is declared.
+	@$(RABBIT) rabbitmqctl -q list_queues name leader members 2>/dev/null \
+		| awk -v n=$$(docker ps --filter 'name=^rabbitmq[0-9]*$$' --filter status=running -q | wc -l) \
+			'NR==1{print; next} {c=gsub(/rabbit@/,"rabbit@"); print $$0 (c<n ? "   <-- only " c " of " n " nodes" : "")}'
 	@echo "--- alarms ---"
 	@$(RABBIT) rabbitmq-diagnostics -q alarms 2>/dev/null || true
 
@@ -164,6 +169,17 @@ kill-node:
 revive-node:
 	@node=$${NODE:-rabbitmq3}; 	$(DOCKER_COMPOSE) $(COMPOSE_ENV) $(COMPOSE_CLUSTER) start $$node
 
+# Adds the missing members to every queue that has fewer than the cluster has nodes.
+# This is the repair for a topology declared before the cluster finished forming, and
+# the same command is what you run after genuinely adding a node.
+.PHONY: grow-queues
+grow-queues:
+	@for node in $$(docker ps --filter 'name=^rabbitmq[0-9]*$$' --filter status=running --format '{{.Names}}'); do \
+		echo "growing queues onto rabbit@$$node"; \
+		$(RABBIT) rabbitmq-queues grow "rabbit@$$node" all 2>/dev/null | grep -E 'ok|error' || true; \
+	done
+	@$(MAKE) --no-print-directory cluster
+
 # A memory alarm is broker wide: it blocks every publisher on every connection
 # while consumers keep draining. Watermark 0 forces one immediately.
 .PHONY: alarm-on
@@ -175,6 +191,14 @@ alarm-on:
 alarm-off:
 	@$(RABBIT) rabbitmqctl set_vm_memory_high_watermark 0.6
 	@echo "watermark back to 0.6"
+
+# --- phase 7: reconciliation ------------------------------------------------
+
+# Places orders under each injected fault and checks the ledger balances.
+# ORDERS and DWELL are forwarded: make reliability ORDERS=200 DWELL=60
+.PHONY: reliability
+reliability:
+	./test/reliability/run.sh --orders $${ORDERS:-100} --dwell $${DWELL:-15}
 
 # Replays the dead letter queue through the orders exchange, which is what is
 # actually wanted once whatever rejected those messages has been fixed.

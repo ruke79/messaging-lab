@@ -22,6 +22,12 @@ internal static partial class Log
 
     [LoggerMessage(
         Level = LogLevel.Error,
+        EventName = "notify.delivery.failed",
+        Message = "Delivery {deliveryTag} threw, which would otherwise stop this consumer silently: {error}")]
+    public static partial void DeliveryFailed(ILogger logger, ulong deliveryTag, string error);
+
+    [LoggerMessage(
+        Level = LogLevel.Error,
         EventName = "notify.order.rejected",
         Message = "Rejecting {messageId} to the dead letter exchange: {reason}")]
     public static partial void OrderRejected(ILogger logger, string messageId, string reason);

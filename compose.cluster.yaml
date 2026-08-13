@@ -55,12 +55,22 @@ services:
       - "${RABBITMQ_PORT3}:5672"
       - "${RABBITMQ_MANAGEMENT_PORT3}:15672"
 
-  # The services wait for the first node only. Waiting for all three would mean a
-  # cluster that cannot start while a node is down, which is the opposite of the
-  # point.
+  # The producer waits for all three nodes, unlike the consumers, because it owns
+  # the topology and a quorum queue's membership is fixed when it is declared.
+  # Declaring against a cluster that has not finished forming produces queues with
+  # one member each, which look like ordinary quorum queues and replicate nothing.
+  #
+  # The cost is that a cold start with a node already down will not proceed. That
+  # only affects `up`, not the restart policy, so a node lost while running is still
+  # a non-event.
   producer:
     environment:
       - RABBITMQ_URL=${RABBITMQ_CLUSTER_URLS}
+    depends_on:
+      rabbitmq2:
+        condition: service_healthy
+      rabbitmq3:
+        condition: service_healthy
   accounting:
     environment:
       - RABBITMQ_URL=${RABBITMQ_CLUSTER_URLS}

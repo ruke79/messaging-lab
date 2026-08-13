@@ -70,6 +70,8 @@ make kill-node          # NODE=rabbitmq2 to pick one
 make revive-node
 make alarm-on           # force a memory alarm, make alarm-off to clear it
 make replay-dead        # shovel orders.dead back into a consumer
+make grow-queues        # add missing members to under-replicated queues
+make reliability        # reconcile every scenario, ORDERS= and DWELL= to taste
 ```
 
 Management UI at <http://localhost:15672> (`demo` / `demo`); Prometheus metrics
@@ -414,6 +416,100 @@ A replay that is meant to work does: seeding `orders.dead` with a valid order an
 running `make replay-dead` put it through `accounting` and into Postgres —
 `recorded order 6475b2b1… on attempt 0`.
 
+## Reconciling, under a fault
+
+The Kafka version of this check compares the records a producer acknowledged against
+the records a consumer read back, because there the log *is* the ledger. Nothing
+here plays that role, so the ledger has to be assembled: Postgres knows what was
+accepted, what has been published and what was persisted; the broker knows what is
+still queued, dead or unroutable. A scenario passes only when those agree.
+
+```sh
+make reliability                                  # every scenario that applies
+./test/reliability/run.sh --scenario quorum-loss --dwell 60
+./test/reliability/run.sh --list
+```
+
+Each scenario places N orders, injects its fault a third of the way through, holds
+it, repairs it, waits for convergence, and then checks five things:
+
+* every order the API accepted is in the `orders` table — the `202` is only sent
+  after the transaction that writes the order and its outbox row commits;
+* the outbox drained to zero, so nothing was stranded;
+* every order that could be handled was persisted exactly once;
+* nothing ended up in `orders.unroutable`;
+* a poison order was dead lettered by both consumers, twice, and by neither lost.
+
+Two design points are worth more than the pass itself.
+
+**The fault has to be held.** Placing 60 orders takes about a second, so a fault
+injected a third of the way through and repaired at the end never overlaps anything.
+`--dwell` keeps it in place, and the outbox is sampled throughout rather than at the
+end, because the depth once a fault is over is zero however badly it bit.
+
+**A fault that does not bite is a failed test, not a pass.** `alarm` and
+`quorum-loss` must strand at least one publish, and the harness fails if they did
+not — otherwise the run proves only that the fault was repaired before it mattered.
+
+### Under-replication passes every message count
+
+The check that earned its place is not about messages at all. Quorum queue
+membership is fixed when the queue is declared, so a topology declared before the
+cluster has finished forming gets queues with **one member each** — which look like
+ordinary quorum queues, replicate nothing, and reconcile perfectly. The harness
+therefore refuses to run at all while any queue has fewer members than there are
+running nodes, and `make grow-queues` is the repair.
+
+This was not hypothetical. `make start-cluster` produced exactly that, and worse:
+
+```
+rabbitmq  sees: rabbit@rabbitmq
+rabbitmq2 sees: rabbit@rabbitmq2, rabbit@rabbitmq3
+rabbitmq3 sees: rabbit@rabbitmq2, rabbit@rabbitmq3
+```
+
+Two clusters, three healthy containers, no complaint from anything. A node picks its
+seed from the peers reachable *at that moment*, and the default budget for finding
+one is ten tries half a second apart; node 2 could see node 3 but not node 1, so it
+elected itself. Three settings fix it — `target_cluster_size_hint = 3` makes a node
+wait for the others instead of proceeding with whoever answered first (and also
+decides how many members a new quorum queue starts with), plus a discovery retry
+budget of a minute rather than five seconds. Three consecutive cold starts after
+that: three nodes, seven queues, three members each.
+
+The producer also waits for all three nodes to be healthy before declaring, which
+costs a cold start with a node already down and is worth it: `depends_on` is only
+evaluated by `up`, so a node lost while running is still a non-event.
+
+### Open: the .NET consumer stops silently after an outage
+
+Running the scenarios back to back surfaced something not yet fully explained, so it
+is recorded rather than claimed as solved. After the cluster faults, `notify` stopped
+consuming:
+
+* three replicas, each holding exactly `prefetch` unacknowledged messages — 60 in
+  total, with 281 ready behind them;
+* the broker reporting all three consumers **active**, all three connections
+  `running`, and no alarm anywhere;
+* the stuck messages perfectly ordinary — a peek showed a valid `order.placed`;
+* not one error line in any of the three logs;
+* a depth that did not move in twelve seconds, and drained to zero the instant the
+  replicas were restarted.
+
+So the messages and the broker were fine and the consumer process was not. The Java
+consumer and the Go publisher recovered from the same faults on their own.
+
+The likely mechanism is that an exception escaped the async delivery handler:
+outstanding delivery tags do not survive automatic recovery, so the first
+acknowledgement after it throws, and an exception thrown out of an
+`AsyncEventingBasicConsumer` handler stops the client dispatching to that consumer —
+while leaving it registered. That is a hypothesis, not a measurement.
+
+What is fixed is the silence, which is the worse half: the handler now catches
+everything and logs it, so the next occurrence names its own exception instead of
+looking like a broker that stopped delivering. Confirming the cause, and discarding
+in-flight deliveries across a recovery rather than acking them, is the next step.
+
 ## Traps this project is built to avoid
 
 Each of these is a default or a shortcut that works in a demo and bites in
@@ -441,6 +537,9 @@ production.
 | ignoring `connection.blocked` | an alarm looks exactly like a hang, so the cause is invisible | the producer logs the block and its reason |
 | shovelling a dead letter back through its original exchange | dead lettering rewrote the routing key, and a shovel has no `mandatory`, so unroutable replays vanish | `alternate-exchange` on `orders`, and replays default to a queue |
 | leaving a finished shovel defined | a terminated shovel runs again on the next broker restart | the parameter is cleared, not just stopped |
+| starting a cluster and its clients together | queue membership is fixed at declare time, so the queues come out with one replica and look perfectly normal | the producer waits for every node, and the harness refuses to run under-replicated |
+| the default peer discovery budget | ten tries half a second apart is not enough for a cold start, and the nodes form more than one cluster without complaining | `target_cluster_size_hint` plus a retry budget of a minute |
+| `docker kill` to simulate a crash | it goes through the same daemon path as `docker stop`, so `restart: unless-stopped` leaves the container down | the fault injector starts the victim again itself |
 | classic mirrored queues | removed in RabbitMQ 4 | quorum queues |
 | sharing a channel between threads | channels are not thread safe | one channel per consumer |
 | a bare trailing slash in the AMQP URL | the path is the vhost, so `.../` is the *empty* vhost; the Java client refuses to connect while Go and .NET quietly default to `/` | the vhost is spelled out as `/%2F` |

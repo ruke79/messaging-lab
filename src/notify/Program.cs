@@ -65,6 +65,24 @@ await channel.BasicQosAsync(0, prefetch, false, stopping.Token);
 var consumer = new AsyncEventingBasicConsumer(channel);
 consumer.ReceivedAsync += async (_, delivered) =>
 {
+    // Everything below runs inside an async event handler, and an exception thrown
+    // out of one is not merely unlogged: the client stops dispatching to this
+    // consumer, which then sits holding a full prefetch window while the broker
+    // still reports it as active. Observed after a broker outage -- three replicas
+    // stuck with twenty unacknowledged messages each, a queue that would not drain,
+    // and not one line in any log. Catching here is what turns that into a message.
+    try
+    {
+        await Handle(delivered);
+    }
+    catch (Exception e)
+    {
+        Log.DeliveryFailed(logger, delivered.DeliveryTag, e.ToString());
+    }
+};
+
+async Task Handle(BasicDeliverEventArgs delivered)
+{
     var messageId = delivered.BasicProperties.MessageId ?? delivered.DeliveryTag.ToString();
 
     Order? order;
@@ -102,7 +120,7 @@ consumer.ReceivedAsync += async (_, delivered) =>
     Log.OrderNotified(logger, instance, order.CustomerId, order.OrderId, channelName);
 
     await channel.BasicAckAsync(delivered.DeliveryTag, false, stopping.Token);
-};
+}
 
 await channel.BasicConsumeAsync(ConsumerName, autoAck: false, consumer, stopping.Token);
 Log.Consuming(logger, ConsumerName, instance, prefetch);
