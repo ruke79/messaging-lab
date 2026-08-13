@@ -112,6 +112,37 @@ func declareUnroutable(ch *amqp.Channel) error {
 	return nil
 }
 
+// StreamQueue is the same order events again, kept instead of consumed.
+//
+// This is the one RabbitMQ feature that answers the row this project keeps coming
+// back to: a queue has no log to rewind, so an event that was read is gone. A stream
+// is an append only log. Reading it does not remove anything, several consumers can
+// read the same records independently, and a consumer says where to start rather than
+// being handed whatever is at the head.
+const StreamQueue = "orders.stream"
+
+func declareStream(ch *amqp.Channel, ordersExchange string) error {
+	// A stream is declared as a queue with a different type, and it binds to the same
+	// exchange with the same pattern accounting uses. Nothing about publishing changes:
+	// the producer does not know this exists.
+	args := amqp.Table{
+		"x-queue-type": "stream",
+		// Retention is the only way data leaves a stream -- consuming certainly does
+		// not -- so a stream without limits grows until the disk does not. Both are
+		// bounds on the oldest end: the newest records are never the ones dropped.
+		"x-max-age":                       envOr("STREAM_MAX_AGE", "1h"),
+		"x-max-length-bytes":              int64(envInt("STREAM_MAX_BYTES", 100*1024*1024)),
+		"x-stream-max-segment-size-bytes": int64(envInt("STREAM_SEGMENT_BYTES", 10*1024*1024)),
+	}
+	if _, err := ch.QueueDeclare(StreamQueue, true, false, false, false, args); err != nil {
+		return fmt.Errorf("declare stream %s: %w", StreamQueue, err)
+	}
+	if err := ch.QueueBind(StreamQueue, "order.#", ordersExchange, false, nil); err != nil {
+		return fmt.Errorf("bind stream %s: %w", StreamQueue, err)
+	}
+	return nil
+}
+
 // DeclareTopology is idempotent, so every service can call it on startup and none
 // of them has to assume another one got there first.
 func DeclareTopology(ch *amqp.Channel, ordersExchange, deadExchange string) error {
@@ -146,7 +177,7 @@ func DeclareTopology(ch *amqp.Channel, ordersExchange, deadExchange string) erro
 		}
 	}
 
-	return nil
+	return declareStream(ch, ordersExchange)
 }
 
 func declareConsumer(ch *amqp.Channel, consumer Consumer, ordersExchange, deadExchange string) error {

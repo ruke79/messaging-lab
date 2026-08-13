@@ -24,6 +24,19 @@ import (
 var logger = slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 func main() {
+	// Two modes in one binary, so reading the stream needs no second service and no
+	// second image: the subcommands are for looking, the default is the pipeline.
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "replay":
+			exitOn(Replay(os.Args[2:], logger))
+			return
+		case "stream-info":
+			exitOn(StreamInfo(logger))
+			return
+		}
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 

@@ -19,8 +19,9 @@ are all in the messaging, not the business logic.
   ║ orders        ║─────────────────▶│ accounting       │ Kotlin
   ║ topic exchange║                  │ retry ladder     │──▶ postgres
   ╚═══════════════╝  order.placed.#  ├──────────────────┤
-        │           ────────────────▶│ notify           │ C#
-        │                            └──────────────────┘
+        │  │        ────────────────▶│ notify           │ C#
+        │  │  order.#                └──────────────────┘
+        │  └──────────▶ orders.stream  (kept, not consumed: make replay)
         │                                    │ reject
         │  ┌─────────────────────────────────┘
         ▼  ▼
@@ -72,6 +73,9 @@ make alarm-on           # force a memory alarm, make alarm-off to clear it
 make replay-dead        # shovel orders.dead back into a consumer
 make grow-queues        # add missing members to under-replicated queues
 make reliability        # reconcile every scenario, ORDERS= and DWELL= to taste
+make stream             # what the stream holds
+make replay FROM=first  # read it again, from anywhere
+make compare-stream     # queue versus stream, end to end
 ```
 
 Management UI at <http://localhost:15672> (`demo` / `demo`); Prometheus metrics
@@ -82,7 +86,7 @@ at <http://localhost:15692/metrics>.
 | | Kafka | RabbitMQ, here |
 | --- | --- | --- |
 | ack unit | offset commit, a batch at a time | one message at a time |
-| reprocessing | rewind the offset | impossible — a read message is gone |
+| reprocessing | rewind the offset | impossible from a queue — but a **stream** is a log, and can be re-read |
 | routing | consumer filters what it fetched | broker routes by key into queues |
 | retry | the application builds it | dead letter exchange plus TTL queues |
 | ordering | per partition | per queue |
@@ -92,13 +96,17 @@ at <http://localhost:15692/metrics>.
 | flow control | `max.poll.records` | `basic.qos` prefetch |
 | scaling a consumer out | bounded by the partition count | add replicas, the queue does not care |
 | strict ordering while scaled | one consumer per partition | `x-single-active-consumer`, the rest stand by |
-| retention | a log kept for a time or a size | none, the queue drains |
+| retention | a log kept for a time or a size | none for a queue; a stream keeps by age and size |
 
 The one with the widest consequences is **reprocessing**. In Kafka a consumer
-that mishandles a batch can have its offsets moved back. RabbitMQ has no log to
-rewind, so anything that must not be lost has to be durable somewhere else before
-it is published — which is why this project starts with an outbox rather than
+that mishandles a batch can have its offsets moved back. A RabbitMQ *queue* has no
+log to rewind, so anything that must not be lost has to be durable somewhere else
+before it is published — which is why this project starts with an outbox rather than
 adding one later.
+
+RabbitMQ does have a log, though: a **stream**, added in the last section below. It
+does not replace the queues and it does not make the outbox unnecessary, but it is
+the one thing here that can be read twice.
 
 ## How the pieces work
 
@@ -640,6 +648,66 @@ indefinitely. After: `51 → 36 → 21 → 6 → 0` as the nodes came back, the 
 deliveries logged as skipped, and 180 orders reconciling against 180 accounting entries
 with nothing left unpublished.
 
+## A stream, which can be read twice
+
+Every order is routed into `orders.stream` as well as into the two queues. Nothing
+about publishing changes — the producer does not know it exists — but the same records
+are now kept rather than consumed.
+
+```sh
+make stream                     # how many records it holds
+make replay FROM=first COUNT=10
+make replay FROM=last
+make replay FROM=42
+make replay FROM=10m            # or an RFC3339 timestamp
+make compare-stream             # the whole contrast, end to end
+```
+
+`make compare-stream` places orders, waits for `accounting` to drain its queue, and
+then shows both sides:
+
+```
+accounting queue 0    <- consuming emptied it
+orders.stream    20   <- consuming did not touch it
+```
+
+The queue is not merely empty, it is *unreadable*: there is no offset to go back to,
+at any price. The stream hands the same twenty records to anyone who asks, from
+wherever they ask, as many times as they ask — reading `first`, then offset `2`, then
+`1m` ago, then `first` again, all returning what they should and none of them
+disturbing the others.
+
+### What a stream is not
+
+It is a log bolted onto a broker whose whole model is queues, and the seams show:
+
+* **Retention is the only way records leave.** Consuming does not remove anything, so
+  a stream without `x-max-age` or `x-max-length-bytes` grows until the disk does not.
+  Both bounds trim the *oldest* end, and segments are the unit: nothing is dropped
+  until a whole segment falls outside the bound.
+* **`first` means the oldest still retained, not the beginning.** With the stream
+  bounded to 30 KB and 360 orders published through it, it held 117 — and `-from first`
+  started at offset **252**. Offsets 0 to 251 are gone.
+* **A truncated offset is not an error.** Asking for offset `5`, or for `2h` ago when
+  nothing that old survives, silently starts at the oldest retained record instead.
+  A consumer that falls behind the retention window therefore resumes with a gap and
+  is never told — the same hazard as Kafka's `auto.offset.reset`, with no setting to
+  make it loud.
+* **A consumer must set a prefetch**, and this one is at least loud:
+  `PRECONDITION_FAILED - consumer prefetch count is not set for stream queue`. A queue
+  can guess how much to hand out because delivery removes it; a stream cannot, because
+  nothing is ever removed.
+* **Acknowledging is flow control, not bookkeeping.** It moves the credit window and
+  remembers nothing, so an AMQP 0.9.1 consumer that wants to resume where it stopped
+  has to store the offset itself. Server-side offset tracking is a feature of the
+  dedicated stream protocol on port 5552, not of the AMQP interface used here.
+* **None of the queue machinery applies.** No dead lettering, no per-message rejection,
+  no retry ladder, no priorities. A stream is a place to read from, not a place to
+  fail into.
+
+So the outbox stays exactly as it was. A stream is a replayable *copy* of what
+happened, which is a different job from making sure the event was published at all.
+
 ## Traps this project is built to avoid
 
 Each of these is a default or a shortcut that works in a demo and bites in
@@ -674,6 +742,9 @@ production.
 | assuming the Java client's recovery is free | it survives a recovery, but the deliveries in flight are requeued and handled again — every time | the consumer deduplicates, and says so when it skips |
 | aiming a recovery test at the wrong node | stopping nodes the client is not connected to never closes its connection, so the test passes without exercising anything | the node hosting the client's own connection is the one to stop |
 | naming one cause for a negative confirm | a full bounded queue and a channel that closed mid-publish arrive identically, and blaming the queue sends the reader after the wrong fault | the message names both |
+| an unbounded stream | consuming never removes a record, so a stream with no retention grows until the disk is full | `x-max-age` and `x-max-length-bytes`, both set |
+| reading a stream from `first` and assuming it is the beginning | it is the oldest record still retained, and a truncated offset or timestamp starts there too, without an error | the gap is documented and the retention bounds are explicit |
+| deleting a queue and expecting its consumers back | the subscriptions went with the queue, and recovery does not re-subscribe because the producer owns the topology | `reset-topology` recreates the consumers as well |
 | classic mirrored queues | removed in RabbitMQ 4 | quorum queues |
 | sharing a channel between threads | channels are not thread safe | one channel per consumer |
 | a bare trailing slash in the AMQP URL | the path is the vhost, so `.../` is the *empty* vhost; the Java client refuses to connect while Go and .NET quietly default to `/` | the vhost is spelled out as `/%2F` |
@@ -689,9 +760,6 @@ production.
 * **A disk alarm.** The memory one is forced with a watermark of 0; the disk
   equivalent (`set_disk_free_limit`) blocks publishers the same way and is worth
   running once to see that the symptom is identical.
-* **Streams.** RabbitMQ's answer to a replayable log, and the one feature that
-  would make the "no reprocessing" row in the table above negotiable. A stream
-  alongside these queues, replayed from an offset, is a project of its own.
 * **Tracing.** The Kotlin consumer carries the OpenTelemetry Java agent (which
   instruments the AMQP client on its own) but the exporters are off, and the other
   two services are not instrumented. Wiring a collector and a trace backend, and
@@ -724,6 +792,9 @@ Each of these was run against the stack, not just reasoned about:
 | unroutable replay | shovelling dead letters through their original exchange lost 6 of 6 silently; with the alternate exchange the same replay landed 2 of 2 in `orders.unroutable` |
 | .NET consumer recovery | the fault that stalled it permanently now drains: 51 → 36 → 21 → 6 → 0 with 180 orders and 180 accounting entries, nothing unpublished |
 | reconciliation | all seven scenarios pass together: 60 orders each, every one recorded and persisted, nothing stranded, nothing unroutable |
+| stream vs queue | after accounting drained its queue to 0 the stream still held all 20 records, and the same three were re-read from `first`, from offset `2` and from `1m` ago without disturbing each other |
+| stream retention | bounded to 30 KB, 360 orders published: 117 retained and `first` starting at offset 252, with offset `5` and `2h` ago both silently starting there too |
+| stream prefetch | a consumer without one is refused: `PRECONDITION_FAILED - consumer prefetch count is not set for stream queue` |
 | Java consumer recovery | the same fault aimed at accounting's own node: 20 unacknowledged at the outage, queue back to zero afterwards, 35 orders recorded, and the requeued deliveries visible as `already recorded` skips |
 | Go publisher confirms | the publisher's node killed under sustained load: 11,520 orders through the outage, 0 unpublished afterwards and no order missing its accounting entry |
 
@@ -740,7 +811,7 @@ src/accounting/     Kotlin: retry ladder, idempotency, Postgres
 src/notify/         C#: prefetch, manual ack, routing key driven behaviour
 src/rabbitmq/       broker image with the Prometheus plugin enabled
 src/postgres/       schema for orders, outbox, and consumer bookkeeping
-test/               no-loss, node loss, prefetch, priority, dead letter replay
+test/               no-loss, node loss, prefetch, priority, replay, queue vs stream
 compose.scale.yaml      replicas of each consumer
 compose.straggler.yaml  one deliberately slow consumer, for the prefetch test
 compose.cluster.yaml    three broker nodes, and the clients pointed at all of them

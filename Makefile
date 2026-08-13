@@ -99,7 +99,7 @@ reset-topology:
 	@# the arguments it started with the moment it reconnects, so the new settings
 	@# would be racing the old ones.
 	@$(DOCKER_COMPOSE) $(COMPOSE_ENV) $(COMPOSE_EXTRA) stop producer >/dev/null 2>&1 || true
-	@for q in accounting notify orders.dead orders.unroutable 		accounting.retry.5s accounting.retry.30s accounting.retry.5m; do 		$(RABBIT) rabbitmqctl delete_queue $$q >/dev/null 2>&1 && echo "deleted queue $$q" || true; 	done
+	@for q in accounting notify orders.dead orders.unroutable orders.stream 		accounting.retry.5s accounting.retry.30s accounting.retry.5m; do 		$(RABBIT) rabbitmqctl delete_queue $$q >/dev/null 2>&1 && echo "deleted queue $$q" || true; 	done
 	@# Exchange arguments are fixed at declare time too, and the alternate exchange on
 	@# orders is one of them. rabbitmqctl has no delete_exchange, so this is the
 	@# management API; the credentials come from .env rather than being repeated here.
@@ -108,6 +108,12 @@ reset-topology:
 	@# force-recreate rather than restart: a restarted container keeps the
 	@# environment it was created with, so a changed setting would not apply.
 	@$(DOCKER_COMPOSE) $(COMPOSE_ENV) $(COMPOSE_EXTRA) up --detach --force-recreate --no-build producer >/dev/null
+	@# Deleting a queue takes its consumers' subscriptions with it, and nothing puts
+	@# them back: the clients hold a connection to a queue that no longer exists, and
+	@# recovery does not re-subscribe because the producer owns the topology. Without
+	@# this the queues come back and simply never drain.
+	@echo "recreating the consumers, whose subscriptions went with the queues"
+	@$(DOCKER_COMPOSE) $(COMPOSE_ENV) $(COMPOSE_EXTRA) up --detach --force-recreate --no-build accounting notify >/dev/null 2>&1 || true
 	@echo "done"
 
 # A burst is what makes prefetch and priority visible; one order at a time never
@@ -191,6 +197,26 @@ alarm-on:
 alarm-off:
 	@$(RABBIT) rabbitmqctl set_vm_memory_high_watermark 0.6
 	@echo "watermark back to 0.6"
+
+# --- phase 8: streams -------------------------------------------------------
+
+# What the stream holds, which is the number a queue cannot have: records that have
+# been read and are still there.
+.PHONY: stream
+stream:
+	@$(DOCKER_COMPOSE) $(COMPOSE_ENV) $(COMPOSE_EXTRA) exec -T producer /usr/src/app/producer stream-info
+
+# Reads the stream again from wherever you point it. FROM takes first, last, next, an
+# offset, an interval like 10m, or an RFC3339 timestamp.
+#   make replay FROM=first COUNT=10
+#   make replay FROM=10m
+.PHONY: replay
+replay:
+	@$(DOCKER_COMPOSE) $(COMPOSE_ENV) $(COMPOSE_EXTRA) exec -T producer 		/usr/src/app/producer replay -from $${FROM:-first} -count $${COUNT:-20}
+
+.PHONY: compare-stream
+compare-stream:
+	./test/compare-stream.sh
 
 # --- phase 7: reconciliation ------------------------------------------------
 
