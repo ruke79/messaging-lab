@@ -83,6 +83,18 @@ depth() {
 # delta taken as (total after - total before) silently understates a busy run once
 # the earlier lines have been discarded. One scenario reported 20 deliveries for 60
 # orders that had demonstrably all been handled.
+#
+# The broker's own counter turns out not to be a measurement basis across a fault
+# either, which is why it is only *checked* in the scenarios that inject none. It lives
+# on the node hosting the queue, so a restart or a leader move resets it, and this helper
+# reads whichever node answers first -- so a before and an after can come from different
+# nodes with different counters. Deltas then land anywhere: negative, or positive but
+# understated (9 for a run that demonstrably handled 60).
+#
+# Two attempts at counting deliveries have now failed for two unrelated reasons: log
+# rotation discards the evidence, and per-node counters reset under exactly the faults
+# being tested. What holds in both cases is the Postgres ledger and the queue draining
+# to zero, so those are what the checks below rest on.
 api() {
     for port in "$RABBITMQ_MANAGEMENT_PORT" "$RABBITMQ_MANAGEMENT_PORT2" "$RABBITMQ_MANAGEMENT_PORT3"; do
         if out=$(curl -fsS -u "$RABBITMQ_USER:$RABBITMQ_PASSWORD" \
@@ -294,9 +306,15 @@ run_scenario() {
     # idempotency absorbed, which no table can show: a duplicate is never stored.
     absorbed=$(( delivered_accounting - persisted - poisoned ))
     printf '    unpublished %s, unroutable %s\n' "$unpublished" "$unroutable"
-    printf '    delivered to accounting %s, of which %s were duplicates it absorbed\n' \
-        "$delivered_accounting" "$absorbed"
-    printf '    delivered to notify %s, which does not deduplicate\n' "$notifies"
+    if [ "$scenario" = none ] || [ "$scenario" = poison ]; then
+        printf '    delivered to accounting %s, of which %s were duplicates it absorbed\n' \
+            "$delivered_accounting" "$absorbed"
+        printf '    delivered to notify %s, which does not deduplicate\n' "$notifies"
+    else
+        printf '    delivered to accounting %s, to notify %s (indicative only: the broker\n' \
+            "$delivered_accounting" "$notifies"
+        printf '    counters reset under this fault, so these are not comparable)\n'
+    fi
     if [ "$scenario" = none ] || [ "$scenario" = poison ]; then
         printf '    in the outbox when the last order was placed: %s\n' "$stranded"
     else
@@ -323,10 +341,17 @@ run_scenario() {
     check "nothing unroutable" "$unroutable" 0
     # Both consumers reject a poison order, and neither loses it.
     check "poison orders dead lettered" "$dead" "$expect_dead"
-    if [ "$notifies" -lt "$expect_persisted" ]; then
-        echo "    FAIL notify saw $notifies of $expect_persisted valid orders"
-        ok=1
-    fi
+    # notify keeps no records of its own, so the only evidence it did the work is the
+    # broker's delivery count -- which is trustworthy only when nothing restarted. Under
+    # a fault, what stands in for this is converged(): its queue reached zero, which it
+    # cannot do without a consumer acknowledging every message.
+    case $scenario in
+        none|poison)
+            if [ "$notifies" -lt "$expect_persisted" ]; then
+                echo "    FAIL notify saw $notifies of $expect_persisted valid orders"
+                ok=1
+            fi ;;
+    esac
     # A fault that blocks publishing has to be seen blocking it. If nothing was ever
     # stranded then the fault was repaired before it bit and the run proved nothing,
     # which is a failure of the test rather than of the code.

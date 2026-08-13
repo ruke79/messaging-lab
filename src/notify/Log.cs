@@ -21,6 +21,36 @@ internal static partial class Log
     public static partial void OrderNotified(ILogger logger, string instance, string customerId, string orderId, string channel);
 
     [LoggerMessage(
+        Level = LogLevel.Warning,
+        EventName = "notify.connection.lost",
+        Message = "The connection closed: {replyCode} {replyText}")]
+    public static partial void ConnectionLost(ILogger logger, ushort replyCode, string replyText);
+
+    [LoggerMessage(
+        Level = LogLevel.Information,
+        EventName = "notify.reconnecting",
+        Message = "Rebuilding the connection, channel and consumer")]
+    public static partial void Reconnecting(ILogger logger);
+
+    [LoggerMessage(
+        Level = LogLevel.Error,
+        EventName = "notify.generation.failed",
+        Message = "This connection generation ended badly, starting another: {error}")]
+    public static partial void GenerationFailed(ILogger logger, string error);
+
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        EventName = "notify.settle.skipped",
+        Message = "The channel closed before this delivery could be settled; the broker will requeue it")]
+    public static partial void SettleSkipped(ILogger logger);
+
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        EventName = "notify.channel.closed",
+        Message = "The channel closed: {replyCode} {replyText}")]
+    public static partial void ChannelClosed(ILogger logger, ushort replyCode, string replyText);
+
+    [LoggerMessage(
         Level = LogLevel.Error,
         EventName = "notify.delivery.failed",
         Message = "Delivery {deliveryTag} threw, which would otherwise stop this consumer silently: {error}")]

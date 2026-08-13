@@ -481,34 +481,84 @@ The producer also waits for all three nodes to be healthy before declaring, whic
 costs a cold start with a node already down and is worth it: `depends_on` is only
 evaluated by `up`, so a node lost while running is still a non-event.
 
-### Open: the .NET consumer stops silently after an outage
+### Two ways of counting deliveries, both wrong
 
-Running the scenarios back to back surfaced something not yet fully explained, so it
-is recorded rather than claimed as solved. After the cluster faults, `notify` stopped
-consuming:
+`notify` keeps no records of its own, so the only evidence it did the work is a count of
+deliveries — and two attempts at getting one failed for unrelated reasons.
 
-* three replicas, each holding exactly `prefetch` unacknowledged messages — 60 in
-  total, with 281 ready behind them;
-* the broker reporting all three consumers **active**, all three connections
-  `running`, and no alarm anywhere;
-* the stuck messages perfectly ordinary — a peek showed a valid `order.placed`;
-* not one error line in any of the three logs;
-* a depth that did not move in twelve seconds, and drained to zero the instant the
-  replicas were restarted.
+Grepping its logs looked fine and was not: the json-file driver rotates at 5MB, so a
+delta taken as *total after minus total before* silently understates a busy run once the
+earlier lines have gone. One scenario reported 20 deliveries for 60 orders that had
+demonstrably all been handled.
 
-So the messages and the broker were fine and the consumer process was not. The Java
+The broker's own per-queue counter replaced it and failed differently. It lives on the
+node hosting the queue, so a restart or a leader move resets it, and the harness reads
+whichever node answers first — so a before and an after can come from different nodes.
+Deltas then land anywhere: negative, or positive but understated (9 for a run that
+handled 60). Guarding against negatives was not enough, because the understated case is
+positive.
+
+So the delivery counts are now *reported* everywhere and *checked* only in the scenarios
+that inject no fault. What stands in for them under a fault is convergence: the notify
+queue reaching zero, which it cannot do unless a consumer acknowledged every message.
+The lesson is not about RabbitMQ — it is that a counter which resets under exactly the
+faults being tested is not a measurement basis, and the durable ledger in Postgres is.
+
+### Automatic recovery, and why the .NET consumer does not use it
+
+Running the scenarios back to back stalled `notify` for good, and the cause turned out
+to be the recovery feature meant to prevent exactly that.
+
+The symptom first. After the cluster faults, three replicas each sat holding a full
+prefetch window — 60 unacknowledged between them, with more queued behind — while the
+broker reported all three consumers **active**, all three connections `running`, and no
+alarm anywhere. The stuck messages were ordinary: a peek showed a valid `order.placed`.
+Not one error line in any of the three logs, a depth that did not move in twelve
+seconds, and a queue that drained the instant the replicas were restarted. So the
+messages and the broker were fine and the consumer process was not — while the Java
 consumer and the Go publisher recovered from the same faults on their own.
 
-The likely mechanism is that an exception escaped the async delivery handler:
-outstanding delivery tags do not survive automatic recovery, so the first
-acknowledgement after it throws, and an exception thrown out of an
-`AsyncEventingBasicConsumer` handler stops the client dispatching to that consumer —
-while leaving it registered. That is a hypothesis, not a measurement.
+Instrumenting the client's own connection events named the chain:
 
-What is fixed is the silence, which is the worse half: the handler now catches
-everything and logs it, so the next occurrence names its own exception instead of
-looking like a broker that stopped delivering. Confirming the cause, and discarding
-in-flight deliveries across a recovery rather than acking them, is the next step.
+```
+warn: The connection closed: 320 CONNECTION_FORCED - broker forced connection closure
+fail: Delivery 11 threw ...: AlreadyClosedException: Already closed ...
+        at RabbitMQ.Client.Impl.RecoveryAwareChannel.BasicAckAsync
+info: The connection recovered
+```
+
+A delivery that was in flight when the connection died carries a delivery tag belonging
+to a channel that no longer exists. Acknowledging it either throws
+`AlreadyClosedException`, as above, or — once recovery has completed — is **discarded
+silently** as a tag from before the recovery. The measured consequence: the consumer
+went on handling messages after recovery, 19 of them, none of those acknowledgements
+took effect, the broker kept holding 20 deliveries as outstanding, and since a consumer
+is never sent more than `prefetch` unacknowledged messages, delivery stopped for good.
+
+The first guess was that an exception had escaped the async handler and killed the
+client's dispatcher. That was wrong, and the instrumentation is what showed it: those
+exceptions *were* caught and logged, and the consumer stalled anyway.
+
+The fix is to stop relying on automatic recovery and own the reconnect, so each
+connection is a **generation** with its own channel and its own consumer:
+
+* a delivery can never span a generation — whatever is in flight dies with its channel,
+  the broker requeues it, and the next generation gets it again with tags belonging to
+  the channel that will acknowledge them;
+* the channel is passed into the handler rather than captured, so an acknowledgement can
+  never reach a later generation's channel;
+* settling on a channel that has already closed is skipped and logged rather than
+  attempted, because the broker has already requeued that message.
+
+It is what the Go publisher in this project already does, for the same underlying
+reason, and it makes the asymmetry precise: **the Java client's recovery can be trusted
+with a consumer; the .NET client's cannot be trusted with unacknowledged deliveries.**
+
+Verified by re-running the fault that caused the stall — two of three nodes stopped
+while a replica held twenty unacknowledged messages. Before: frozen at 20 unacknowledged
+indefinitely. After: `51 → 36 → 21 → 6 → 0` as the nodes came back, the requeued
+deliveries logged as skipped, and 180 orders reconciling against 180 accounting entries
+with nothing left unpublished.
 
 ## Traps this project is built to avoid
 
@@ -540,6 +590,7 @@ production.
 | starting a cluster and its clients together | queue membership is fixed at declare time, so the queues come out with one replica and look perfectly normal | the producer waits for every node, and the harness refuses to run under-replicated |
 | the default peer discovery budget | ten tries half a second apart is not enough for a cold start, and the nodes form more than one cluster without complaining | `target_cluster_size_hint` plus a retry budget of a minute |
 | `docker kill` to simulate a crash | it goes through the same daemon path as `docker stop`, so `restart: unless-stopped` leaves the container down | the fault injector starts the victim again itself |
+| trusting the .NET client's automatic recovery with a consumer | an acknowledgement for a delivery that predates the recovery is discarded silently, so the broker holds the prefetch window for ever and delivery stops | the consumer owns its reconnect, one generation per connection |
 | classic mirrored queues | removed in RabbitMQ 4 | quorum queues |
 | sharing a channel between threads | channels are not thread safe | one channel per consumer |
 | a bare trailing slash in the AMQP URL | the path is the vhost, so `.../` is the *empty* vhost; the Java client refuses to connect while Go and .NET quietly default to `/` | the vhost is spelled out as `/%2F` |
@@ -588,6 +639,8 @@ Each of these was run against the stack, not just reasoned about:
 | memory alarm | publishers blocked cluster-wide on a one-node alarm while consumers drained 60 messages to 0; the producer logged `reason="low on memory"` |
 | shovel replay | a valid order seeded into `orders.dead` was replayed into `accounting` and recorded in Postgres |
 | unroutable replay | shovelling dead letters through their original exchange lost 6 of 6 silently; with the alternate exchange the same replay landed 2 of 2 in `orders.unroutable` |
+| .NET consumer recovery | the fault that stalled it permanently now drains: 51 → 36 → 21 → 6 → 0 with 180 orders and 180 accounting entries, nothing unpublished |
+| reconciliation | all seven scenarios pass together: 60 orders each, every one recorded and persisted, nothing stranded, nothing unroutable |
 
 Most of the traps in the table above were found by running these tests, not by
 reading the documentation — including the two that contradict the obvious

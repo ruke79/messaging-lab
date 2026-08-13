@@ -46,42 +46,105 @@ var factory = new ConnectionFactory
 {
     Uri = new Uri(amqpUrls[0]),
     ClientProvidedName = ConsumerName,
-    // Reconnect on its own, but do not recreate topology: the producer owns that.
-    AutomaticRecoveryEnabled = true,
-    TopologyRecoveryEnabled = true
+    // Off on purpose; see the loop below. The topology belongs to the producer either
+    // way, so there would be nothing for topology recovery to rebuild.
+    AutomaticRecoveryEnabled = false,
+    TopologyRecoveryEnabled = false
 };
-// Passing the endpoints rather than relying on factory.Uri alone is what lets a
-// node stop without taking this consumer with it: the client tries the others,
-// both on the first connection and on every recovery attempt.
+// Passing the endpoints rather than relying on factory.Uri alone is what lets a node
+// stop without taking this consumer with it: the client tries the others, on the first
+// connection and on every reconnect.
 var endpoints = amqpUrls.Select(url => new AmqpTcpEndpoint(new Uri(url))).ToList();
 
-await using var connection = await ConnectAsync(factory, endpoints, logger, stopping.Token);
-await using var channel = await connection.CreateChannelAsync(cancellationToken: stopping.Token);
-
-// A consumer with no prefetch limit is handed the whole queue, which starves its
-// peers and holds every one of those messages in this process's memory.
-await channel.BasicQosAsync(0, prefetch, false, stopping.Token);
-
-var consumer = new AsyncEventingBasicConsumer(channel);
-consumer.ReceivedAsync += async (_, delivered) =>
+// Automatic recovery is deliberately off, and this is the reason.
+//
+// With it on, the client reconnects and re-registers the consumer by itself, which
+// looks like exactly what is wanted until a delivery outlives the connection it
+// arrived on. Its delivery tag belongs to a channel that no longer exists, so
+// acknowledging it either throws AlreadyClosedException or -- worse -- is discarded
+// silently as a tag from before the recovery. Measured against a three node cluster
+// losing quorum: the consumer went on handling messages after the recovery, none of
+// those acknowledgements took effect, the broker went on holding twenty deliveries as
+// outstanding, and delivery stopped for good. Three replicas, no error in any log, a
+// queue that would not drain, and a broker still reporting every consumer as active.
+//
+// Owning the reconnect instead makes each connection a generation with its own
+// channel and its own consumer. A delivery can then never span one: whatever was in
+// flight dies with its channel, the broker requeues it, and the next generation gets
+// it again with tags that belong to the channel doing the acknowledging. It is also
+// what the Go publisher in this project already does, for the same reason.
+while (!stopping.IsCancellationRequested)
 {
-    // Everything below runs inside an async event handler, and an exception thrown
-    // out of one is not merely unlogged: the client stops dispatching to this
-    // consumer, which then sits holding a full prefetch window while the broker
-    // still reports it as active. Observed after a broker outage -- three replicas
-    // stuck with twenty unacknowledged messages each, a queue that would not drain,
-    // and not one line in any log. Catching here is what turns that into a message.
     try
     {
-        await Handle(delivered);
+        await RunGenerationAsync();
+    }
+    catch (OperationCanceledException) when (stopping.IsCancellationRequested)
+    {
+        break;
     }
     catch (Exception e)
     {
-        Log.DeliveryFailed(logger, delivered.DeliveryTag, e.ToString());
+        Log.GenerationFailed(logger, e.Message);
+        await Task.Delay(TimeSpan.FromSeconds(1), stopping.Token);
     }
-};
+}
 
-async Task Handle(BasicDeliverEventArgs delivered)
+Log.ShuttingDown(logger);
+
+// Consumes until the connection or the channel goes away, then returns so the caller
+// can start again from a clean one.
+async Task RunGenerationAsync()
+{
+    await using var connection = await ConnectAsync(factory, endpoints, logger, stopping.Token);
+    await using var channel = await connection.CreateChannelAsync(cancellationToken: stopping.Token);
+
+    // Closure is the signal to rebuild, so it has to be observable rather than
+    // silent. TrySetResult, because the connection and the channel both report it.
+    var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    connection.ConnectionShutdownAsync += (_, e) =>
+    {
+        Log.ConnectionLost(logger, e.ReplyCode, e.ReplyText ?? "");
+        closed.TrySetResult();
+        return Task.CompletedTask;
+    };
+    channel.ChannelShutdownAsync += (_, e) =>
+    {
+        Log.ChannelClosed(logger, e.ReplyCode, e.ReplyText ?? "");
+        closed.TrySetResult();
+        return Task.CompletedTask;
+    };
+
+    // A consumer with no prefetch limit is handed the whole queue, which starves its
+    // peers and holds every one of those messages in this process's memory.
+    await channel.BasicQosAsync(0, prefetch, false, stopping.Token);
+
+    var consumer = new AsyncEventingBasicConsumer(channel);
+    consumer.ReceivedAsync += async (_, delivered) =>
+    {
+        // An exception thrown out of an async event handler is not merely unlogged:
+        // the client stops dispatching to this consumer, which then sits holding a
+        // full prefetch window while the broker still reports it as active.
+        try
+        {
+            await HandleAsync(channel, delivered);
+        }
+        catch (Exception e)
+        {
+            Log.DeliveryFailed(logger, delivered.DeliveryTag, e.ToString());
+        }
+    };
+
+    await channel.BasicConsumeAsync(ConsumerName, autoAck: false, consumer, stopping.Token);
+    Log.Consuming(logger, ConsumerName, instance, prefetch);
+
+    await closed.Task.WaitAsync(stopping.Token);
+    Log.Reconnecting(logger);
+}
+
+// The channel is passed in rather than captured, so an acknowledgement always goes to
+// the channel the delivery arrived on and never to a later generation's.
+async Task HandleAsync(IChannel channel, BasicDeliverEventArgs delivered)
 {
     var messageId = delivered.BasicProperties.MessageId ?? delivered.DeliveryTag.ToString();
 
@@ -95,14 +158,14 @@ async Task Handle(BasicDeliverEventArgs delivered)
         // Retrying will not make this parse. Rejecting without requeue hands it to
         // the queue's dead letter exchange instead of putting it back at the head.
         Log.OrderRejected(logger, messageId, e.Message);
-        await channel.BasicRejectAsync(delivered.DeliveryTag, false, stopping.Token);
+        await SettleAsync(channel, () => channel.BasicRejectAsync(delivered.DeliveryTag, false, stopping.Token));
         return;
     }
 
     if (order is null || string.IsNullOrEmpty(order.OrderId))
     {
         Log.OrderRejected(logger, messageId, "it carries no order id");
-        await channel.BasicRejectAsync(delivered.DeliveryTag, false, stopping.Token);
+        await SettleAsync(channel, () => channel.BasicRejectAsync(delivered.DeliveryTag, false, stopping.Token));
         return;
     }
 
@@ -118,20 +181,21 @@ async Task Handle(BasicDeliverEventArgs delivered)
     }
 
     Log.OrderNotified(logger, instance, order.CustomerId, order.OrderId, channelName);
-
-    await channel.BasicAckAsync(delivered.DeliveryTag, false, stopping.Token);
+    await SettleAsync(channel, () => channel.BasicAckAsync(delivered.DeliveryTag, false, stopping.Token));
 }
 
-await channel.BasicConsumeAsync(ConsumerName, autoAck: false, consumer, stopping.Token);
-Log.Consuming(logger, ConsumerName, instance, prefetch);
+// Settling a delivery on a channel that has already closed cannot succeed, and does
+// not need to: the broker requeues everything that was outstanding on it. Skipping is
+// the correct outcome, and saying so is what keeps it from looking like a lost message.
+async Task SettleAsync(IChannel channel, Func<ValueTask> settle)
+{
+    if (!channel.IsOpen)
+    {
+        Log.SettleSkipped(logger);
+        return;
+    }
 
-try
-{
-    await Task.Delay(Timeout.Infinite, stopping.Token);
-}
-catch (OperationCanceledException)
-{
-    Log.ShuttingDown(logger);
+    await settle();
 }
 
 static async Task<IConnection> ConnectAsync(
