@@ -346,6 +346,38 @@ would wait for ever. `OUTBOX_CONFIRM_TIMEOUT` is what turns that into a retry. T
 API kept returning `202` throughout, the events stayed in the outbox, and about ten
 seconds after the second node came back the backlog drained on its own.
 
+### And the Go publisher, which has a different exposure
+
+A publisher never acknowledges anything, so the stale-delivery-tag problem cannot reach
+it. Its equivalent is the **publisher confirm**, whose tag is also per channel and also
+restarts at 1 — so the question is what happens to confirms that are outstanding when
+the channel dies.
+
+The client answers it in `deferredConfirmations.Close()`: every pending confirmation is
+resolved with `setAck(false)`. Not left hanging, and — the part that matters — never
+resolved positively. The dispatcher returns on a negative confirm *before*
+`MarkPublished`, so the transaction never commits and the rows stay in the outbox to be
+published again. Duplicates are possible, loss is not.
+
+Measured twice against a node kill aimed at the publisher's own node:
+
+| | result |
+| --- | --- |
+| killed mid-burst | 97 orders accepted, 97 persisted, nothing left unpublished |
+| killed under sustained load | 11,520 orders placed through the outage; after convergence, 0 unpublished and **0 orders without an accounting entry** |
+
+What the check turned up was not a loss but a lie. The negative-confirm branch reported
+`broker refused …, a bounded queue is full`, which is one of at least two causes: a
+queue at `x-max-length` with `reject-publish` refuses the publish, and a channel closing
+with publishes in flight produces exactly the same negative confirmation. Someone
+debugging an outage would have gone looking for a full queue. It now names both.
+
+Worth being precise about what was *not* exercised: in practice a node dying usually
+surfaces one step earlier, as the publish call itself failing (`the channel closed,
+reconnecting`), because the window in which a publish succeeds and its confirm is then
+orphaned is narrow. Repeated kills under load did not land in it. The corrected message
+rests on the client's source rather than on having caught it.
+
 ## Alarms, or why back pressure stops the world
 
 RabbitMQ protects itself by refusing to accept more work, and it does so
@@ -641,6 +673,7 @@ production.
 | trusting the .NET client's automatic recovery with a consumer | an acknowledgement for a delivery that predates the recovery is discarded silently, so the broker holds the prefetch window for ever and delivery stops | the consumer owns its reconnect, one generation per connection |
 | assuming the Java client's recovery is free | it survives a recovery, but the deliveries in flight are requeued and handled again — every time | the consumer deduplicates, and says so when it skips |
 | aiming a recovery test at the wrong node | stopping nodes the client is not connected to never closes its connection, so the test passes without exercising anything | the node hosting the client's own connection is the one to stop |
+| naming one cause for a negative confirm | a full bounded queue and a channel that closed mid-publish arrive identically, and blaming the queue sends the reader after the wrong fault | the message names both |
 | classic mirrored queues | removed in RabbitMQ 4 | quorum queues |
 | sharing a channel between threads | channels are not thread safe | one channel per consumer |
 | a bare trailing slash in the AMQP URL | the path is the vhost, so `.../` is the *empty* vhost; the Java client refuses to connect while Go and .NET quietly default to `/` | the vhost is spelled out as `/%2F` |
@@ -692,6 +725,7 @@ Each of these was run against the stack, not just reasoned about:
 | .NET consumer recovery | the fault that stalled it permanently now drains: 51 → 36 → 21 → 6 → 0 with 180 orders and 180 accounting entries, nothing unpublished |
 | reconciliation | all seven scenarios pass together: 60 orders each, every one recorded and persisted, nothing stranded, nothing unroutable |
 | Java consumer recovery | the same fault aimed at accounting's own node: 20 unacknowledged at the outage, queue back to zero afterwards, 35 orders recorded, and the requeued deliveries visible as `already recorded` skips |
+| Go publisher confirms | the publisher's node killed under sustained load: 11,520 orders through the outage, 0 unpublished afterwards and no order missing its accounting entry |
 
 Most of the traps in the table above were found by running these tests, not by
 reading the documentation — including the two that contradict the obvious

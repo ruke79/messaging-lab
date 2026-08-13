@@ -102,10 +102,14 @@ func (d *Dispatcher) dispatchBatch(ctx context.Context) error {
 			return fmt.Errorf("waiting for confirm of %s: %w", published[i], err)
 		}
 		if !acked {
-			// A queue at x-max-length with reject-publish nacks here. The batch stays
-			// in the outbox, so the backlog becomes the producer's problem rather than
-			// the broker's memory.
-			return fmt.Errorf("broker refused %s, a bounded queue is full", published[i])
+			// Two different faults arrive here as the same negative confirmation, and
+			// naming only one of them sends the reader after the wrong thing. A queue at
+			// x-max-length with reject-publish refuses the publish outright; a channel
+			// that closes with publishes outstanding also resolves every one of them as
+			// negative, because that is what this client does rather than leave them
+			// pending. Either way the batch stays in the outbox and is published again,
+			// so the backlog is the producer's problem rather than the broker's memory.
+			return fmt.Errorf("publish of %s was not confirmed: the broker refused it (a bounded queue at x-max-length) or the channel closed with it in flight", published[i])
 		}
 	}
 
