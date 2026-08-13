@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Three broker nodes, so that "quorum queue" means something.
+#
+#   make start-cluster
+#   make cluster            # node and queue member status
+#   make kill-node          # stop one and watch it carry on
+#
+# Everything is declared as a quorum queue already, but on one node a quorum of
+# one is just a queue. Only here does a stopped broker stop being an outage.
+#
+# The three nodes share an Erlang cookie, which is how they are allowed to talk
+# to each other at all, and the same conf.d drop-in listing all three.
+
+services:
+  rabbitmq:
+    environment:
+      - RABBITMQ_DEFAULT_USER=${RABBITMQ_USER}
+      - RABBITMQ_DEFAULT_PASS=${RABBITMQ_PASSWORD}
+      - RABBITMQ_ERLANG_COOKIE=${RABBITMQ_ERLANG_COOKIE}
+    volumes:
+      - ./src/rabbitmq/cluster.conf:/etc/rabbitmq/conf.d/20-cluster.conf:ro
+
+  rabbitmq2:
+    extends:
+      file: compose.yaml
+      service: rabbitmq
+    container_name: rabbitmq2
+    hostname: rabbitmq2
+    environment:
+      - RABBITMQ_DEFAULT_USER=${RABBITMQ_USER}
+      - RABBITMQ_DEFAULT_PASS=${RABBITMQ_PASSWORD}
+      - RABBITMQ_ERLANG_COOKIE=${RABBITMQ_ERLANG_COOKIE}
+    volumes:
+      - ./src/rabbitmq/cluster.conf:/etc/rabbitmq/conf.d/20-cluster.conf:ro
+    # !override, not a plain list: extends appends sequences, so without it these
+    # nodes would also try to publish node 1's ports.
+    ports: !override
+      - "${RABBITMQ_PORT2}:5672"
+      - "${RABBITMQ_MANAGEMENT_PORT2}:15672"
+
+  rabbitmq3:
+    extends:
+      file: compose.yaml
+      service: rabbitmq
+    container_name: rabbitmq3
+    hostname: rabbitmq3
+    environment:
+      - RABBITMQ_DEFAULT_USER=${RABBITMQ_USER}
+      - RABBITMQ_DEFAULT_PASS=${RABBITMQ_PASSWORD}
+      - RABBITMQ_ERLANG_COOKIE=${RABBITMQ_ERLANG_COOKIE}
+    volumes:
+      - ./src/rabbitmq/cluster.conf:/etc/rabbitmq/conf.d/20-cluster.conf:ro
+    ports: !override
+      - "${RABBITMQ_PORT3}:5672"
+      - "${RABBITMQ_MANAGEMENT_PORT3}:15672"
+
+  # The services wait for the first node only. Waiting for all three would mean a
+  # cluster that cannot start while a node is down, which is the opposite of the
+  # point.
+  producer:
+    environment:
+      - RABBITMQ_URL=${RABBITMQ_CLUSTER_URLS}
+  accounting:
+    environment:
+      - RABBITMQ_URL=${RABBITMQ_CLUSTER_URLS}
+  notify:
+    environment:
+      - RABBITMQ_URL=${RABBITMQ_CLUSTER_URLS}

@@ -7,6 +7,7 @@ package accounting
 import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.rabbitmq.client.AMQP
+import com.rabbitmq.client.Address
 import com.rabbitmq.client.Channel
 import com.rabbitmq.client.ConnectionFactory
 import com.rabbitmq.client.DefaultConsumer
@@ -56,16 +57,23 @@ fun main() {
     // adding replicas is visible instead of being lost in the noise.
     val processingDelay = System.getenv("PROCESSING_DELAY_MS")?.toLongOrNull() ?: 0L
 
+    // One url, or a comma separated cluster. The first entry carries the
+    // credentials and the vhost; the others only have to name a node.
+    val amqpUrls = amqpUrl.split(",").map(String::trim).filter(String::isNotEmpty)
     val factory = ConnectionFactory().apply {
-        setUri(amqpUrl)
+        setUri(amqpUrls.first())
         // Recover from a dropped connection without losing the consumer, but leave
         // topology alone: the producer owns it.
         isAutomaticRecoveryEnabled = true
         isTopologyRecoveryEnabled = true
     }
+    // Handing the client a list is all that is needed for a node to be able to
+    // stop: it picks one that answers, on the first connection and on every
+    // recovery attempt after that.
+    val addresses = amqpUrls.map { Address.parseAddress(it.substringAfterLast('@').substringBefore('/')) }
 
     val database = connectDatabase(dbUrl)
-    val connection = factory.newConnection(CONSUMER)
+    val connection = factory.newConnection(addresses, CONSUMER)
     val channel = connection.createChannel()
 
     // Without this the broker pushes the whole queue at one consumer, which both

@@ -79,18 +79,61 @@ func shortDuration(d time.Duration) string {
 	}
 }
 
+// quorumArgs are the arguments every queue in this project starts from.
+//
+// A quorum queue's leader defaults to the node the declaring client is connected
+// to, which on a cluster means one node leading everything and the other two only
+// replicating: every write goes through the same process. balanced spreads the
+// leaders instead, and it has to be set at declare time like the rest of them.
+func quorumArgs() amqp.Table {
+	return amqp.Table{
+		"x-queue-type":           "quorum",
+		"x-queue-leader-locator": "balanced",
+	}
+}
+
+// UnroutableExchange catches what the orders exchange could not route, so that a
+// routing key matching no binding is a message in a queue rather than nothing at
+// all.
+const UnroutableExchange = "orders.unroutable"
+
+func declareUnroutable(ch *amqp.Channel) error {
+	// Fanout, not topic: it has one queue and there is nothing to route on. The
+	// message that arrives here is by definition one whose key matched nothing.
+	if err := ch.ExchangeDeclare(UnroutableExchange, amqp.ExchangeFanout, true, false, false, false, nil); err != nil {
+		return fmt.Errorf("declare exchange %s: %w", UnroutableExchange, err)
+	}
+	if _, err := ch.QueueDeclare(UnroutableExchange, true, false, false, false, quorumArgs()); err != nil {
+		return fmt.Errorf("declare queue %s: %w", UnroutableExchange, err)
+	}
+	if err := ch.QueueBind(UnroutableExchange, "", UnroutableExchange, false, nil); err != nil {
+		return fmt.Errorf("bind queue %s: %w", UnroutableExchange, err)
+	}
+	return nil
+}
+
 // DeclareTopology is idempotent, so every service can call it on startup and none
 // of them has to assume another one got there first.
 func DeclareTopology(ch *amqp.Channel, ordersExchange, deadExchange string) error {
+	if err := declareUnroutable(ch); err != nil {
+		return err
+	}
+
 	for _, exchange := range []string{ordersExchange, deadExchange} {
-		if err := ch.ExchangeDeclare(exchange, amqp.ExchangeTopic, true, false, false, false, nil); err != nil {
-			return fmt.Errorf("declare exchange %s: %w", exchange, err)
+		// An unroutable publish is discarded, and a shovel has no mandatory flag to
+		// ask otherwise, so replaying a dead letter through here would lose it
+		// silently. An alternate exchange is the server side version of mandatory and
+		// applies to every publisher rather than only the ones that opted in.
+		args := amqp.Table{"alternate-exchange": UnroutableExchange}
+		if err := ch.ExchangeDeclare(exchange, amqp.ExchangeTopic, true, false, false, false, args); err != nil {
+			return fmt.Errorf("declare exchange %s (exchange arguments are fixed at declare time, see make reset-topology): %w",
+				exchange, err)
 		}
 	}
 
 	// Everything that is given up on lands in one queue, tagged by which consumer
 	// gave up, so there is a single place to look and to replay from.
-	if _, err := ch.QueueDeclare(deadExchange, true, false, false, false, amqp.Table{"x-queue-type": "quorum"}); err != nil {
+	if _, err := ch.QueueDeclare(deadExchange, true, false, false, false, quorumArgs()); err != nil {
 		return fmt.Errorf("declare queue %s: %w", deadExchange, err)
 	}
 	if err := ch.QueueBind(deadExchange, "#", deadExchange, false, nil); err != nil {
@@ -113,11 +156,10 @@ func declareConsumer(ch *amqp.Channel, consumer Consumer, ordersExchange, deadEx
 
 	// A rejected message goes to the dead letter exchange rather than back onto the
 	// queue, so a message nothing can handle cannot spin in front of the rest.
-	args := amqp.Table{
-		"x-queue-type":              consumer.QueueType(),
-		"x-dead-letter-exchange":    deadExchange,
-		"x-dead-letter-routing-key": "dead." + consumer.Name,
-	}
+	args := quorumArgs()
+	args["x-queue-type"] = consumer.QueueType()
+	args["x-dead-letter-exchange"] = deadExchange
+	args["x-dead-letter-routing-key"] = "dead." + consumer.Name
 	if consumer.MaxLength > 0 {
 		args["x-max-length"] = int32(consumer.MaxLength)
 		// Without this the broker drops the oldest message to make room, which is
@@ -147,12 +189,10 @@ func declareConsumer(ch *amqp.Channel, consumer Consumer, ordersExchange, deadEx
 	// the head hold back everything behind it until its own delay expires.
 	for attempt := range consumer.Backoff {
 		name := consumer.RetryQueue(attempt)
-		retryArgs := amqp.Table{
-			"x-queue-type":              "quorum",
-			"x-message-ttl":             int32(consumer.Backoff[attempt].Milliseconds()),
-			"x-dead-letter-exchange":    consumer.RedeliverExchange(),
-			"x-dead-letter-routing-key": consumer.Name,
-		}
+		retryArgs := quorumArgs()
+		retryArgs["x-message-ttl"] = int32(consumer.Backoff[attempt].Milliseconds())
+		retryArgs["x-dead-letter-exchange"] = consumer.RedeliverExchange()
+		retryArgs["x-dead-letter-routing-key"] = consumer.Name
 		if _, err := ch.QueueDeclare(name, true, false, false, false, retryArgs); err != nil {
 			return fmt.Errorf("declare queue %s: %w", name, err)
 		}

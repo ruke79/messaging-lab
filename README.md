@@ -61,6 +61,17 @@ make compare-priority   # needs NOTIFY_MAX_PRIORITY, see below
 make reset-topology     # delete the queues so changed arguments apply
 ```
 
+And so does the cluster:
+
+```sh
+make start-cluster      # three nodes
+make cluster            # leaders, members, alarms
+make kill-node          # NODE=rabbitmq2 to pick one
+make revive-node
+make alarm-on           # force a memory alarm, make alarm-off to clear it
+make replay-dead        # shovel orders.dead back into a consumer
+```
+
 Management UI at <http://localhost:15672> (`demo` / `demo`); Prometheus metrics
 at <http://localhost:15692/metrics>.
 
@@ -74,6 +85,8 @@ at <http://localhost:15692/metrics>.
 | retry | the application builds it | dead letter exchange plus TTL queues |
 | ordering | per partition | per queue |
 | durability | replication and in-sync replicas | quorum queues (Raft) |
+| back pressure | per partition, and the producer gets an error | broker wide, and the publisher is told nothing |
+| replaying failures | move the offset back | move the messages, with a shovel |
 | flow control | `max.poll.records` | `basic.qos` prefetch |
 | scaling a consumer out | bounded by the partition count | add replicas, the queue does not care |
 | strict ordering while scaled | one consumer per partition | `x-single-active-consumer`, the rest stand by |
@@ -262,6 +275,145 @@ Two things that only turned up by running it:
   window into a steady stream — which is the practical argument for making a
   consumer idempotent whether or not its own queue is bounded.
 
+## A cluster
+
+One node makes a quorum queue a queue with extra bookkeeping. Three make it what
+its name says.
+
+```sh
+make start-cluster                 # three nodes, same cookie, same conf.d drop-in
+make cluster                       # leaders, members, alarms
+./test/verify-node-loss.sh         # stop the leader mid-run and count
+```
+
+Nodes find each other with the `classic_config` peer discovery backend — the node
+list is in `src/rabbitmq/cluster.conf` rather than in DNS or the Kubernetes API —
+and they only talk to a peer presenting the same Erlang cookie. The drop-in is
+mounted by the cluster overlay only, so a single node run does not spend its
+startup waiting for peers that will never answer.
+
+### Replication is not failover
+
+A queue replicated three ways still becomes unreachable if the client only knows
+the node that stopped. Each client expresses the fix differently, and none of them
+does it by default:
+
+| | how it takes a list |
+| --- | --- |
+| Go (`amqp091-go`) | nothing built in — `Broker.dialAny` tries the entries in turn |
+| Java (`amqp-client`) | `newConnection(List<Address>)`, used on every recovery attempt |
+| .NET (`RabbitMQ.Client`) | `CreateConnectionAsync(IList<AmqpTcpEndpoint>)` |
+
+`RABBITMQ_URL` therefore takes a comma separated list in all three, which is the
+only difference between the single node and the cluster configuration.
+
+### Leaders concentrate unless told otherwise
+
+A quorum queue's leader defaults to the node the declaring client is connected to.
+Since one producer declares this whole topology, that put all seven leaders on
+node 1: every write went through one process while the other two only replicated.
+`x-queue-leader-locator: balanced` at declare time spreads them, 3/2/2 here.
+
+### What a lost node actually costs
+
+`./test/verify-node-loss.sh` stops the node **leading** the queues, not a follower,
+in the middle of a hundred orders:
+
+| | result |
+| --- | --- |
+| orders placed | 100 of 100 |
+| left unpublished | 0 |
+| accounting entries | 100 of 100 |
+| duplicates | 0 |
+| leaders afterwards | re-elected across the two survivors |
+
+Nothing had to be done about it. Compare that with the single node no-loss test,
+where stopping the broker left the producer stuck until it was taught to redial.
+
+Stopping a **second** node is where it gets interesting. Two of three down means no
+quorum, and the failure mode is not what a nack-shaped mental model expects:
+
+```
+level=ERROR msg="outbox dispatch failed, will retry"
+  error="waiting for confirm of dfb5b4b2…: context deadline exceeded"
+```
+
+The publish is neither confirmed nor rejected. The queue cannot commit, so the
+broker says nothing at all, and a dispatcher waiting for confirms without a timeout
+would wait for ever. `OUTBOX_CONFIRM_TIMEOUT` is what turns that into a retry. The
+API kept returning `202` throughout, the events stayed in the outbox, and about ten
+seconds after the second node came back the backlog drained on its own.
+
+## Alarms, or why back pressure stops the world
+
+RabbitMQ protects itself by refusing to accept more work, and it does so
+broker-wide rather than per queue. `make alarm-on` drops the memory watermark to 0
+to force it:
+
+| | under a memory alarm |
+| --- | --- |
+| publishers | blocked — every connection on every node in the cluster |
+| consumers | unaffected; both queues drained from 60 to 0 while the alarm was up |
+| `list_connections state` | `blocking` for connections that publish, `blocked` for one already stopped |
+| the client's view | a confirm that never arrives — the same symptom as no quorum |
+
+That last row is the trap. A blocked publisher gets no error, so a memory alarm and
+a broken quorum are indistinguishable from the client unless it listens for
+`connection.blocked`, which is why the producer now does:
+
+```
+level=WARN msg="the broker blocked this connection, publishes will not be
+  confirmed until it clears" reason="low on memory"
+```
+
+An alarm raised on one node blocks publishers on all three. This is the part with
+no Kafka equivalent: there, a broker under pressure slows down or rejects the
+partitions it owns, and a producer sees an error per record. Here the whole cluster
+stops accepting anything, and the only clue is a notification most clients ignore.
+
+## Replaying what was given up on
+
+Dead lettering is only half of a strategy — something has to put the messages back
+once the reason they failed is fixed. Kafka rewinds an offset; RabbitMQ has to move
+the messages, and the tool for that is a **shovel**: a broker-side consumer that
+reads a queue and publishes elsewhere, acknowledging as it goes.
+
+```sh
+make replay-dead                                  # into the accounting queue
+DEST_QUEUE=notify make replay-dead                # into notify instead
+ROUTING_KEY=order.placed make replay-dead         # through the orders exchange
+```
+
+`src-delete-after: queue-length` makes the shovel stop once it has drained what was
+in the queue when it started, and clearing the parameter afterwards matters: a
+terminated shovel is still *defined*, and would run again after a broker restart.
+
+### The replay that silently lost everything
+
+The obvious version of this — shovel `orders.dead` back through the `orders`
+exchange — deleted six messages and delivered none of them. The queue went from 6
+to 0, no consumer saw anything, and nothing appeared anywhere else.
+
+Dead lettering had rewritten the routing key to `dead.accounting`, and the `orders`
+exchange binds `order.#` and `order.placed.#`. Neither matches, so every replayed
+message was unroutable. `mandatory` would have caught that for the dispatcher, but
+**a shovel has no mandatory flag**, so the messages were dropped without a trace.
+
+Two changes came out of it:
+
+* The `orders` and `orders.dead` exchanges now carry
+  `alternate-exchange: orders.unroutable`, the server-side version of `mandatory`
+  that applies to every publisher rather than the ones that opted in. Re-running the
+  same replay afterwards put the two messages in `orders.unroutable` instead of
+  nowhere.
+* Replays default to a **queue** destination rather than the exchange, since a
+  single shovel can only set one routing key, and forcing one on a mixed queue
+  would quietly turn a high value order into an ordinary one.
+
+A replay that is meant to work does: seeding `orders.dead` with a valid order and
+running `make replay-dead` put it through `accounting` and into Postgres —
+`recorded order 6475b2b1… on attempt 0`.
+
 ## Traps this project is built to avoid
 
 Each of these is a default or a shortcut that works in a demo and bites in
@@ -283,6 +435,12 @@ production.
 | a large prefetch on a priority queue | priority reorders the queue, and a large prefetch means the queue is empty | the two are documented as exclusive |
 | changing a queue argument in place | the declare fails with `PRECONDITION_FAILED` and the service crash loops | `make reset-topology` deletes them first |
 | a one-off `VAR=x docker compose up` | it applies to that container only, and is silently lost the next time compose recreates it | the switches live in `.env` |
+| replicating a queue but giving the client one address | the queue survives the node the client cannot do without | every client takes the whole node list |
+| letting leaders default | all of them land on the node the declaring client used, so one node takes every write | `x-queue-leader-locator: balanced` |
+| waiting for a confirm with no timeout | a queue with no quorum, and a blocked publisher, both answer nothing at all | `OUTBOX_CONFIRM_TIMEOUT`, and `connection.blocked` is logged |
+| ignoring `connection.blocked` | an alarm looks exactly like a hang, so the cause is invisible | the producer logs the block and its reason |
+| shovelling a dead letter back through its original exchange | dead lettering rewrote the routing key, and a shovel has no `mandatory`, so unroutable replays vanish | `alternate-exchange` on `orders`, and replays default to a queue |
+| leaving a finished shovel defined | a terminated shovel runs again on the next broker restart | the parameter is cleared, not just stopped |
 | classic mirrored queues | removed in RabbitMQ 4 | quorum queues |
 | sharing a channel between threads | channels are not thread safe | one channel per consumer |
 | a bare trailing slash in the AMQP URL | the path is the vhost, so `.../` is the *empty* vhost; the Java client refuses to connect while Go and .NET quietly default to `/` | the vhost is spelled out as `/%2F` |
@@ -290,13 +448,17 @@ production.
 
 ## What is deliberately not here
 
-* **The memory alarm itself.** Bounded queues keep one queue from causing it, but
-  watching an alarm block every publisher broker-wide — and seeing that a blocked
-  publisher looks like a hang rather than an error — needs the broker's memory
-  watermark lowered on purpose.
-* **A cluster.** Everything is declared as a quorum queue, but there is one node,
-  so nothing is actually replicated. Running three nodes and killing one is where
-  quorum queues start earning their name.
+* **A network partition.** Stopping a node is not the same as two halves of a
+  cluster that can each see their own members and not the others.
+  `cluster_partition_handling = autoheal` is configured and never exercised;
+  provoking a real partition needs the container network broken rather than a
+  process stopped.
+* **A disk alarm.** The memory one is forced with a watermark of 0; the disk
+  equivalent (`set_disk_free_limit`) blocks publishers the same way and is worth
+  running once to see that the symptom is identical.
+* **Streams.** RabbitMQ's answer to a replayable log, and the one feature that
+  would make the "no reprocessing" row in the table above negotiable. A stream
+  alongside these queues, replayed from an offset, is a project of its own.
 * **Tracing.** The Kotlin consumer carries the OpenTelemetry Java agent (which
   instruments the AMQP client on its own) but the exporters are off, and the other
   two services are not instrumented. Wiring a collector and a trace backend, and
@@ -320,6 +482,13 @@ Each of these was run against the stack, not just reasoned about:
 | priority | 5 high value orders published last were handled first at prefetch 1, and last of all at prefetch 25 |
 | bounded queue | with `x-max-length=10` and accounting stopped, the dispatcher was refused, retried, and left the events in the outbox; restarting accounting drained the queue and cleared the outbox to 0 |
 | quorum bound is soft | bounded at 10, one publish at a time settles at 11; a batch of 30 in flight all went in |
+| cluster | three nodes formed on first start; all 7 queues replicated to 3 members; leaders 3/2/2 with `balanced` |
+| leader loss | the node leading the queues stopped mid-run: 100 of 100 orders, 0 unpublished, 0 duplicates, leaders re-elected |
+| quorum loss | two of three down: publishes stopped being confirmed rather than being refused, the outbox held them, and the backlog drained ~10s after the node returned |
+| node rejoin | a returning node was back to a member of all 7 queues without intervention |
+| memory alarm | publishers blocked cluster-wide on a one-node alarm while consumers drained 60 messages to 0; the producer logged `reason="low on memory"` |
+| shovel replay | a valid order seeded into `orders.dead` was replayed into `accounting` and recorded in Postgres |
+| unroutable replay | shovelling dead letters through their original exchange lost 6 of 6 silently; with the alternate exchange the same replay landed 2 of 2 in `orders.unroutable` |
 
 Most of the traps in the table above were found by running these tests, not by
 reading the documentation — including the two that contradict the obvious
@@ -334,7 +503,8 @@ src/accounting/     Kotlin: retry ladder, idempotency, Postgres
 src/notify/         C#: prefetch, manual ack, routing key driven behaviour
 src/rabbitmq/       broker image with the Prometheus plugin enabled
 src/postgres/       schema for orders, outbox, and consumer bookkeeping
-test/               no-loss, prefetch and priority verification
+test/               no-loss, node loss, prefetch, priority, dead letter replay
 compose.scale.yaml      replicas of each consumer
 compose.straggler.yaml  one deliberately slow consumer, for the prefetch test
+compose.cluster.yaml    three broker nodes, and the clients pointed at all of them
 ```

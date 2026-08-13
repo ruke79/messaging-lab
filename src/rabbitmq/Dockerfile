@@ -2,5 +2,10 @@
 
 FROM rabbitmq:4.1-management
 
-# The Prometheus plugin ships with the distribution but is not on by default.
-RUN rabbitmq-plugins enable --offline rabbitmq_prometheus
+# All three ship with the distribution but none of them is on by default. Shovel
+# moves messages between queues, which is how a dead letter queue is replayed once
+# whatever rejected those messages has been fixed.
+RUN rabbitmq-plugins enable --offline \
+        rabbitmq_prometheus \
+        rabbitmq_shovel \
+        rabbitmq_shovel_management

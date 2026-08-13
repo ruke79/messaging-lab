@@ -2,8 +2,10 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,7 +21,11 @@ import (
 // using the channel it opened at startup simply fails forever after the first
 // restart.
 type Broker struct {
-	URL      string
+	// URLs is every node this publisher may use. Replicating a queue across a
+	// cluster buys nothing if the client only knows the node that stopped, and this
+	// client has no equivalent of the address list the Java and .NET clients take:
+	// trying the entries in turn is the whole of the feature.
+	URLs     []string
 	Logger   *slog.Logger
 	OnCreate func(*amqp.Channel) error
 
@@ -42,9 +48,9 @@ func (b *Broker) Channel() (*amqp.Channel, error) {
 
 	b.closeLocked()
 
-	conn, err := amqp.Dial(b.URL)
+	conn, err := b.dialAny()
 	if err != nil {
-		return nil, fmt.Errorf("dial: %w", err)
+		return nil, err
 	}
 
 	ch, err := conn.Channel()
@@ -61,8 +67,53 @@ func (b *Broker) Channel() (*amqp.Channel, error) {
 		}
 	}
 
+	b.watchBlocked(conn)
+
 	b.conn, b.ch = conn, ch
 	return ch, nil
+}
+
+// watchBlocked reports the one failure that is otherwise invisible.
+//
+// When the broker raises a memory or disk alarm it stops reading from publishing
+// connections rather than refusing anything, so a publish is neither confirmed nor
+// returned and the only symptom is a confirm that never arrives -- identical to
+// what a queue with no quorum looks like. connection.blocked carries the reason,
+// which is the difference between "the broker is out of memory" and a mystery.
+func (b *Broker) watchBlocked(conn *amqp.Connection) {
+	blockings := conn.NotifyBlocked(make(chan amqp.Blocking, 1))
+	go func() {
+		for blocking := range blockings {
+			if blocking.Active {
+				b.Logger.Warn("the broker blocked this connection, publishes will not be confirmed until it clears",
+					slog.String("reason", blocking.Reason))
+				continue
+			}
+			b.Logger.Info("the broker unblocked this connection")
+		}
+	}()
+}
+
+func (b *Broker) dialAny() (*amqp.Connection, error) {
+	var errs []error
+	for _, url := range b.URLs {
+		conn, err := amqp.Dial(url)
+		if err == nil {
+			return conn, nil
+		}
+		errs = append(errs, fmt.Errorf("dial %s: %w", hostOf(url), err))
+	}
+
+	return nil, errors.Join(errs...)
+}
+
+// hostOf keeps credentials out of the logs; a failed dial otherwise prints the
+// password in every message.
+func hostOf(url string) string {
+	if at := strings.LastIndex(url, "@"); at >= 0 {
+		return url[at+1:]
+	}
+	return url
 }
 
 // Connect blocks until the broker answers, so startup does not depend on compose

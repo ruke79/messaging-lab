@@ -39,16 +39,23 @@ AppDomain.CurrentDomain.ProcessExit += (_, _) => stopping.Cancel();
 // The producer emits camelCase JSON; the General default would match nothing.
 var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
 
+// One url, or a comma separated cluster. The first entry carries the credentials
+// and the vhost; the others only have to name a node.
+var amqpUrls = amqpUrl.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 var factory = new ConnectionFactory
 {
-    Uri = new Uri(amqpUrl),
+    Uri = new Uri(amqpUrls[0]),
     ClientProvidedName = ConsumerName,
     // Reconnect on its own, but do not recreate topology: the producer owns that.
     AutomaticRecoveryEnabled = true,
     TopologyRecoveryEnabled = true
 };
+// Passing the endpoints rather than relying on factory.Uri alone is what lets a
+// node stop without taking this consumer with it: the client tries the others,
+// both on the first connection and on every recovery attempt.
+var endpoints = amqpUrls.Select(url => new AmqpTcpEndpoint(new Uri(url))).ToList();
 
-await using var connection = await ConnectAsync(factory, logger, stopping.Token);
+await using var connection = await ConnectAsync(factory, endpoints, logger, stopping.Token);
 await using var channel = await connection.CreateChannelAsync(cancellationToken: stopping.Token);
 
 // A consumer with no prefetch limit is handed the whole queue, which starves its
@@ -109,13 +116,17 @@ catch (OperationCanceledException)
     Log.ShuttingDown(logger);
 }
 
-static async Task<IConnection> ConnectAsync(ConnectionFactory factory, ILogger logger, CancellationToken token)
+static async Task<IConnection> ConnectAsync(
+    ConnectionFactory factory,
+    IList<AmqpTcpEndpoint> endpoints,
+    ILogger logger,
+    CancellationToken token)
 {
     for (var attempt = 1; attempt <= 30; attempt++)
     {
         try
         {
-            return await factory.CreateConnectionAsync(token);
+            return await factory.CreateConnectionAsync(endpoints, token);
         }
         catch (Exception e) when (attempt < 30)
         {

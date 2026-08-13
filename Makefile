@@ -5,6 +5,10 @@ COMPOSE_ENV = --env-file .env
 # Every overlay, so a teardown or a query also sees the scaled replicas and the
 # slow consumer used by test/compare-prefetch.sh.
 COMPOSE_ALL = -f compose.yaml -f compose.scale.yaml -f compose.straggler.yaml
+# Extra overlays for targets that recreate a service. On the cluster a recreated
+# producer needs the cluster overlay, or it comes back pointing at one node:
+#   make reset-topology COMPOSE_EXTRA="-f compose.yaml -f compose.cluster.yaml"
+COMPOSE_EXTRA ?=
 RABBIT = $(DOCKER_COMPOSE) $(COMPOSE_ENV) exec -T rabbitmq
 PSQL = $(DOCKER_COMPOSE) $(COMPOSE_ENV) exec -T orders-db psql -qtA -U orders -d orders -c
 
@@ -94,12 +98,16 @@ reset-topology:
 	@# The producer has to be down first. A running one re-declares the queue with
 	@# the arguments it started with the moment it reconnects, so the new settings
 	@# would be racing the old ones.
-	@$(DOCKER_COMPOSE) $(COMPOSE_ENV) stop producer >/dev/null 2>&1 || true
-	@for q in accounting notify orders.dead 		accounting.retry.5s accounting.retry.30s accounting.retry.5m; do 		$(RABBIT) rabbitmqctl delete_queue $$q >/dev/null 2>&1 && echo "deleted $$q" || true; 	done
+	@$(DOCKER_COMPOSE) $(COMPOSE_ENV) $(COMPOSE_EXTRA) stop producer >/dev/null 2>&1 || true
+	@for q in accounting notify orders.dead orders.unroutable 		accounting.retry.5s accounting.retry.30s accounting.retry.5m; do 		$(RABBIT) rabbitmqctl delete_queue $$q >/dev/null 2>&1 && echo "deleted queue $$q" || true; 	done
+	@# Exchange arguments are fixed at declare time too, and the alternate exchange on
+	@# orders is one of them. rabbitmqctl has no delete_exchange, so this is the
+	@# management API; the credentials come from .env rather than being repeated here.
+	@. ./.env; for x in orders orders.dead orders.unroutable accounting.redeliver notify.redeliver; do 		curl -fsS -u $$RABBITMQ_USER:$$RABBITMQ_PASSWORD -X DELETE 			"http://localhost:$$RABBITMQ_MANAGEMENT_PORT/api/exchanges/%2F/$$x" >/dev/null 2>&1 			&& echo "deleted exchange $$x" || true; 	done
 	@echo "recreating the producer so it declares them again"
 	@# force-recreate rather than restart: a restarted container keeps the
 	@# environment it was created with, so a changed setting would not apply.
-	@$(DOCKER_COMPOSE) $(COMPOSE_ENV) up --detach --force-recreate --no-build producer >/dev/null
+	@$(DOCKER_COMPOSE) $(COMPOSE_ENV) $(COMPOSE_EXTRA) up --detach --force-recreate --no-build producer >/dev/null
 	@echo "done"
 
 # A burst is what makes prefetch and priority visible; one order at a time never
@@ -123,6 +131,56 @@ compare-prefetch:
 .PHONY: compare-priority
 compare-priority:
 	./test/compare-priority.sh
+
+# --- phase 6: a cluster, alarms, and replaying ------------------------------
+
+COMPOSE_CLUSTER = -f compose.yaml -f compose.scale.yaml -f compose.cluster.yaml
+
+.PHONY: start-cluster
+start-cluster:
+	$(DOCKER_COMPOSE) $(COMPOSE_ENV) $(COMPOSE_CLUSTER) up --detach --remove-orphans
+	@echo ""
+	@echo "Three nodes. Queue members and leaders: make cluster"
+	@echo "Node 2 and 3 management UIs: http://localhost:15673 http://localhost:15674"
+
+# Where each quorum queue's leader is and which nodes hold a copy. A queue with
+# one member is not replicated, whatever its type says.
+.PHONY: cluster
+cluster:
+	@echo "--- nodes ---"
+	@$(RABBIT) rabbitmqctl -q cluster_status 2>/dev/null 		| awk '/Running Nodes/{on=1;next} on&&/^rabbit@/{print} on&&/^[A-Z]/{exit}' || true
+	@echo "--- queue leaders and members ---"
+	@$(RABBIT) rabbitmqctl list_queues name leader members 2>/dev/null | grep -v '^Listing'
+	@echo "--- alarms ---"
+	@$(RABBIT) rabbitmq-diagnostics -q alarms 2>/dev/null || true
+
+# Stops one node. Everything should carry on: a quorum of three tolerates one
+# loss, and each client was given all three addresses.
+.PHONY: kill-node
+kill-node:
+	@node=$${NODE:-rabbitmq3}; echo "stopping $$node"; 	$(DOCKER_COMPOSE) $(COMPOSE_ENV) $(COMPOSE_CLUSTER) stop $$node
+
+.PHONY: revive-node
+revive-node:
+	@node=$${NODE:-rabbitmq3}; 	$(DOCKER_COMPOSE) $(COMPOSE_ENV) $(COMPOSE_CLUSTER) start $$node
+
+# A memory alarm is broker wide: it blocks every publisher on every connection
+# while consumers keep draining. Watermark 0 forces one immediately.
+.PHONY: alarm-on
+alarm-on:
+	@$(RABBIT) rabbitmqctl set_vm_memory_high_watermark 0
+	@echo "memory alarm raised on this node"
+
+.PHONY: alarm-off
+alarm-off:
+	@$(RABBIT) rabbitmqctl set_vm_memory_high_watermark 0.6
+	@echo "watermark back to 0.6"
+
+# Replays the dead letter queue through the orders exchange, which is what is
+# actually wanted once whatever rejected those messages has been fixed.
+.PHONY: replay-dead
+replay-dead:
+	./test/replay-dead.sh
 
 .PHONY: consumers
 consumers:

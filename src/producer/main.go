@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -40,7 +41,7 @@ func main() {
 	// idempotent, and re-declaring means a broker that came back without its
 	// definitions is put right before anything is published to it.
 	broker := &Broker{
-		URL:    mustEnv("RABBITMQ_URL"),
+		URLs:   envList("RABBITMQ_URL"),
 		Logger: logger,
 		OnCreate: func(ch *amqp.Channel) error {
 			if err := DeclareTopology(ch, ordersExchange, deadExchange); err != nil {
@@ -212,6 +213,23 @@ func mustEnv(name string) string {
 		os.Exit(1)
 	}
 	return value
+}
+
+// envList reads one or more comma separated URLs. One node and a whole cluster
+// are then the same variable, which is what keeps the cluster overlay to nothing
+// but a different value for it.
+func envList(name string) []string {
+	var urls []string
+	for _, part := range strings.Split(mustEnv(name), ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			urls = append(urls, trimmed)
+		}
+	}
+	if len(urls) == 0 {
+		logger.Error("no usable url", slog.String("name", name))
+		os.Exit(1)
+	}
+	return urls
 }
 
 func envOr(name, fallback string) string {
