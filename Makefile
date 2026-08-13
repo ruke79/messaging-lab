@@ -198,6 +198,22 @@ alarm-off:
 	@$(RABBIT) rabbitmqctl set_vm_memory_high_watermark 0.6
 	@echo "watermark back to 0.6"
 
+# --- phase 9: partitions ----------------------------------------------------
+
+# Splits the cluster without stopping anything, which a stopped node cannot imitate.
+# Only the clustering port is blocked, so clients can still reach every node.
+.PHONY: partition
+partition:
+	./test/partition.sh split
+
+.PHONY: heal
+heal:
+	./test/partition.sh heal
+
+.PHONY: partition-status
+partition-status:
+	@./test/partition.sh status
+
 # --- phase 8: streams -------------------------------------------------------
 
 # What the stream holds, which is the number a queue cannot have: records that have

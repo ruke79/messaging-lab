@@ -34,7 +34,7 @@ FAIL=0
 COMPOSE_BASE="docker compose --env-file .env"
 COMPOSE="$COMPOSE_BASE -f compose.yaml -f compose.scale.yaml -f compose.cluster.yaml"
 
-SCENARIOS="none broker-restart consumer-kill alarm leader-loss quorum-loss poison"
+SCENARIOS="none broker-restart consumer-kill alarm leader-loss quorum-loss partition poison"
 
 usage() {
     echo "scenarios:"
@@ -44,6 +44,7 @@ usage() {
     echo "  alarm           force a memory alarm, blocking every publisher"
     echo "  leader-loss     stop the node leading the queues (cluster only)"
     echo "  quorum-loss     stop two of three nodes (cluster only)"
+    echo "  partition       split the cluster in two with everything still running (cluster only)"
     echo "  poison          a tenth of the orders cannot be parsed by anyone"
 }
 
@@ -158,6 +159,13 @@ inject() {
             echo "    stopping $STOPPED, leaving one of three"
             $COMPOSE stop $STOPPED >/dev/null 2>&1
             ;;
+        partition)
+            # Nothing stops. Every node keeps running and keeps accepting AMQP; they
+            # simply cannot see each other, which is the case a stopped node cannot
+            # imitate and the only one cluster_partition_handling is about.
+            echo "    splitting the cluster, with every node still running"
+            ./test/partition.sh split >/dev/null 2>&1
+            ;;
     esac
 }
 
@@ -172,6 +180,12 @@ repair() {
         leader-loss|quorum-loss)
             echo "    starting $STOPPED again"
             $COMPOSE start $STOPPED >/dev/null 2>&1
+            ;;
+        partition)
+            # Healing is where autoheal acts, and it restarts nodes -- including ones
+            # that were on the majority side -- so convergence takes longer here.
+            echo "    restoring the link; autoheal now picks a winner and restarts the rest"
+            ./test/partition.sh heal >/dev/null 2>&1
             ;;
         consumer-kill)
             # The restart policy does not cover this. docker kill goes through the same
@@ -202,7 +216,7 @@ run_scenario() {
 
     nodes=$(nodes_running | wc -l | tr -d ' ')
     case $scenario in
-        leader-loss|quorum-loss)
+        leader-loss|quorum-loss|partition)
             if [ "$nodes" -lt 3 ]; then
                 printf '%-15s SKIP  needs three nodes, %s running (make start-cluster)\n' "$scenario" "$nodes"
                 return 0

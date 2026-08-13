@@ -76,6 +76,9 @@ make reliability        # reconcile every scenario, ORDERS= and DWELL= to taste
 make stream             # what the stream holds
 make replay FROM=first  # read it again, from anywhere
 make compare-stream     # queue versus stream, end to end
+make partition          # split the cluster with every node still running
+make partition-status
+make heal
 ```
 
 Management UI at <http://localhost:15672> (`demo` / `demo`); Prometheus metrics
@@ -648,6 +651,77 @@ indefinitely. After: `51 → 36 → 21 → 6 → 0` as the nodes came back, the 
 deliveries logged as skipped, and 180 orders reconciling against 180 accounting entries
 with nothing left unpublished.
 
+## A partition, where nothing stops
+
+Stopping a node is agreed on by everyone: the others see it go and carry on. A
+partition is the case where every node is running, every node believes it is fine, and
+each side can only see itself — so both sides may decide they are the cluster.
+`cluster_partition_handling = autoheal` has been configured here since the cluster was
+built and had never once been exercised.
+
+```sh
+make partition          # node 1 on one side, nodes 2 and 3 on the other
+make partition-status
+make heal
+./test/reliability/run.sh --scenario partition --dwell 75
+```
+
+The split is made with `iptables` inside each container's network namespace, blocking
+only the clustering port (25672) and epmd (4369). AMQP is left alone deliberately:
+clients can still reach every node, which is what makes this a partition rather than an
+outage.
+
+### What each side could see, and do
+
+| | minority (node 1) | majority (nodes 2 and 3) |
+| --- | --- | --- |
+| `cluster_status` | itself only | each other only |
+| `Network Partitions` | **(none)** | **(none)** |
+| client connections | 0 | all six consumers, and the producer |
+| `list_queues` | returns nothing | normal |
+| publishing a message | **hung; killed at 30s** | `{"routed":true}` |
+
+Three things there are worth more than the pass:
+
+* **You cannot tell a partition from an outage by looking at one side.** Each side
+  reports the others as simply not running, and `Network Partitions` says `(none)` on
+  both — the partition is only *recorded* once the sides meet again. Detection is not
+  instant either: the Erlang tick timeout means a cut link goes unnoticed for up to a
+  minute, and the first attempt at this test looked like it had failed when it had only
+  not been noticed yet.
+* **The minority hangs rather than refuses.** A publish through the isolated node was
+  still waiting when it was killed at thirty seconds; the identical publish through the
+  majority returned immediately. That is the same signature as a lost quorum and as a
+  memory alarm — this project's third instance of "the failure is silence".
+* **The clients sorted themselves out.** Every consumer and the producer ended up on
+  the majority side without intervention, because each was given the whole node list.
+  The pipeline kept working through a split brain, which is the payoff for that one
+  configuration decision.
+
+### What autoheal actually does
+
+Healing the link is where it acts, and the log is blunt about it:
+
+```
+* Winner:     rabbit@rabbitmq2
+* Losers:     [rabbit@rabbitmq,rabbit@rabbitmq3]
+Autoheal: we were selected to restart; winner is rabbit@rabbitmq2
+Mnesia(rabbit@rabbitmq): ** ERROR ** mnesia_event got {inconsistent_database,
+                                     starting_partitioned_network, ...}
+```
+
+Note the losers. `rabbit@rabbitmq3` was on the **majority** side and was restarted
+anyway: autoheal picks a single winning *node* and restarts every other node in the
+cluster, not the minority side. Surviving the partition does not protect a node from
+the recovery. On a cluster carrying real traffic that is a much bigger event than the
+partition was, and it is the argument for `pause_minority` instead — which stops the
+minority immediately rather than letting both sides run and sorting it out afterwards.
+
+Reconciled through all of it, with the fault held for 75 seconds: 60 orders accepted,
+60 recorded, 60 persisted, nothing stranded at the end and nothing unroutable. At the
+peak 54 of them were waiting in the outbox, so the fault did bite. Convergence took
+115 seconds, most of which was the nodes autoheal had restarted coming back.
+
 ## A stream, which can be read twice
 
 Every order is routed into `orders.stream` as well as into the two queues. Nothing
@@ -745,6 +819,9 @@ production.
 | an unbounded stream | consuming never removes a record, so a stream with no retention grows until the disk is full | `x-max-age` and `x-max-length-bytes`, both set |
 | reading a stream from `first` and assuming it is the beginning | it is the oldest record still retained, and a truncated offset or timestamp starts there too, without an error | the gap is documented and the retention bounds are explicit |
 | deleting a queue and expecting its consumers back | the subscriptions went with the queue, and recovery does not re-subscribe because the producer owns the topology | `reset-topology` recreates the consumers as well |
+| reading one side of a partition | each side reports the others as *down* and no partition at all, so it is indistinguishable from an outage until the sides meet again | both sides are checked, and the tick timeout is accounted for |
+| assuming autoheal only restarts the minority | it picks one winning node and restarts every other node, including ones that never lost quorum | documented, with `pause_minority` named as the alternative |
+| `iptables -s` on the OUTPUT chain | source there is the local node, so a rule pair written symmetrically silently leaves outbound traffic flowing | `-s` on INPUT, `-d` on OUTPUT |
 | classic mirrored queues | removed in RabbitMQ 4 | quorum queues |
 | sharing a channel between threads | channels are not thread safe | one channel per consumer |
 | a bare trailing slash in the AMQP URL | the path is the vhost, so `.../` is the *empty* vhost; the Java client refuses to connect while Go and .NET quietly default to `/` | the vhost is spelled out as `/%2F` |
@@ -752,11 +829,6 @@ production.
 
 ## What is deliberately not here
 
-* **A network partition.** Stopping a node is not the same as two halves of a
-  cluster that can each see their own members and not the others.
-  `cluster_partition_handling = autoheal` is configured and never exercised;
-  provoking a real partition needs the container network broken rather than a
-  process stopped.
 * **A disk alarm.** The memory one is forced with a watermark of 0; the disk
   equivalent (`set_disk_free_limit`) blocks publishers the same way and is worth
   running once to see that the symptom is identical.
@@ -795,6 +867,8 @@ Each of these was run against the stack, not just reasoned about:
 | stream vs queue | after accounting drained its queue to 0 the stream still held all 20 records, and the same three were re-read from `first`, from offset `2` and from `1m` ago without disturbing each other |
 | stream retention | bounded to 30 KB, 360 orders published: 117 retained and `first` starting at offset 252, with offset `5` and `2h` ago both silently starting there too |
 | stream prefetch | a consumer without one is refused: `PRECONDITION_FAILED - consumer prefetch count is not set for stream queue` |
+| partition | cluster split with every node running: the minority served nobody and its publishes hung, the majority carried on, all clients moved themselves to it, and 60 of 60 orders reconciled with 54 stranded at the peak |
+| autoheal | winner `rabbit@rabbitmq2`, losers `[rabbit@rabbitmq, rabbit@rabbitmq3]` — including a node from the majority side — and a full cluster again 115s later |
 | Java consumer recovery | the same fault aimed at accounting's own node: 20 unacknowledged at the outage, queue back to zero afterwards, 35 orders recorded, and the requeued deliveries visible as `already recorded` skips |
 | Go publisher confirms | the publisher's node killed under sustained load: 11,520 orders through the outage, 0 unpublished afterwards and no order missing its accounting entry |
 
@@ -811,7 +885,7 @@ src/accounting/     Kotlin: retry ladder, idempotency, Postgres
 src/notify/         C#: prefetch, manual ack, routing key driven behaviour
 src/rabbitmq/       broker image with the Prometheus plugin enabled
 src/postgres/       schema for orders, outbox, and consumer bookkeeping
-test/               no-loss, node loss, prefetch, priority, replay, queue vs stream
+test/               no-loss, node loss, partition, prefetch, priority, replay, stream
 compose.scale.yaml      replicas of each consumer
 compose.straggler.yaml  one deliberately slow consumer, for the prefetch test
 compose.cluster.yaml    three broker nodes, and the clients pointed at all of them
