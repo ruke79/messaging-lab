@@ -12,6 +12,8 @@ import com.rabbitmq.client.Channel
 import com.rabbitmq.client.ConnectionFactory
 import com.rabbitmq.client.DefaultConsumer
 import com.rabbitmq.client.Envelope
+import com.rabbitmq.client.Recoverable
+import com.rabbitmq.client.RecoveryListener
 import org.apache.logging.log4j.LogManager
 import org.apache.logging.log4j.Logger
 import java.sql.Connection
@@ -74,6 +76,36 @@ fun main() {
 
     val database = connectDatabase(dbUrl)
     val connection = factory.newConnection(addresses, CONSUMER)
+
+    // Recovery is silent by default, and silence around an outage is what made the
+    // equivalent problem in the C# consumer take so long to find. This client's
+    // recovery is safe for a consumer -- see the note below -- but that is a property
+    // worth being able to confirm from a log rather than assume.
+    connection.addShutdownListener { cause ->
+        if (cause.isInitiatedByApplication) {
+            logger.info("connection closed on shutdown")
+        } else {
+            logger.warn("connection lost: ${cause.reason}")
+        }
+    }
+    (connection as? Recoverable)?.addRecoveryListener(object : RecoveryListener {
+        override fun handleRecoveryStarted(recoverable: Recoverable) {
+            logger.warn("recovering the connection")
+        }
+
+        override fun handleRecovery(recoverable: Recoverable) {
+            // Deliveries that were outstanding when the connection died cannot be
+            // acknowledged: their tags belong to the dead channel, and this client
+            // discards such an acknowledgement silently rather than throwing. The
+            // broker has already requeued those messages, so they arrive again -- which
+            // is safe here only because processed_message makes handling them twice a
+            // no-op. Deliveries that arrive after this point acknowledge normally,
+            // because the client shifts their tags by the same offset it subtracts on
+            // acknowledgement. That is the difference from the C# client, which drops
+            // the acknowledgement without shifting the delivery, and stops for good.
+            logger.info("connection recovered; anything in flight will be redelivered")
+        }
+    })
     val channel = connection.createChannel()
 
     // Without this the broker pushes the whole queue at one consumer, which both

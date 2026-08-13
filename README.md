@@ -551,8 +551,56 @@ connection is a **generation** with its own channel and its own consumer:
   attempted, because the broker has already requeued that message.
 
 It is what the Go publisher in this project already does, for the same underlying
-reason, and it makes the asymmetry precise: **the Java client's recovery can be trusted
-with a consumer; the .NET client's cannot be trusted with unacknowledged deliveries.**
+reason.
+
+### The same rule in the Java client, and why it survives it
+
+The obvious next question is whether `accounting` has the same problem, and the answer
+is that it has the same *rule* and not the same outcome.
+
+Decompiling the Java client shows `RecoveryAwareChannelN.basicAck` doing exactly what
+the .NET one does — computing `deliveryTag - activeDeliveryTagOffset` and **returning
+silently** when the result is not positive, so an acknowledgement for a pre-recovery tag
+is dropped without an error. What the same class also does, and what makes the
+difference, is `processDelivery` → `offsetDeliveryTag`: it shifts every *incoming*
+delivery tag up by that same offset before the application sees it. Post-recovery
+deliveries therefore land above the offset and acknowledge normally; only genuinely
+stale tags are discarded. The .NET client shares the drop and, by measurement, not the
+compensation.
+
+Measured the same way, with the fault aimed at the node `accounting` was actually
+connected to — the first attempt proved nothing because it stopped two *other* nodes and
+the client never lost its connection at all:
+
+```
+connection lost: CONNECTION_FORCED - broker forced connection closure
+recovering the connection
+connection recovered; anything in flight will be redelivered
+skipping abedcb49-… for order 4c9aab1f-…, already recorded
+skipping 49db08d0-… for order 1a708d9d-…, already recorded
+```
+
+Twenty unacknowledged deliveries at the moment of the outage, and afterwards the queue
+drained to zero with 35 more orders recorded. No stall.
+
+Three things are worth taking from that:
+
+* **Correct here does not mean correct in general.** The deliveries in flight were
+  requeued by the broker and handled a second time — guaranteed, not merely possible.
+  `accounting` is right about it only because `processed_message` makes handling one
+  twice a no-op. A Java consumer without that would double-count on every recovery.
+* **Java at least complains.** Acknowledging on a channel that is already closed throws
+  `AlreadyClosedException` there, which the client routes to its exception handler and
+  logs. The .NET equivalent was silent, which is why it took instrumentation to find.
+* **Blocking the delivery callback delays recovery.** With a two second sleep per
+  message the client logged `Consumer dispatcher for channel didn't shutdown after
+  waiting for 10000 ms` — it waits ten seconds for the dispatcher and then gives up.
+  Harmless with `PROCESSING_DELAY_MS` at its default of 0, and a reason not to do real
+  work in the callback.
+
+Both consumers now log connection loss and recovery, which is the part neither of them
+had: the .NET one because it needed proving, the Java one because "it recovers" is a
+claim worth being able to check rather than assume.
 
 Verified by re-running the fault that caused the stall — two of three nodes stopped
 while a replica held twenty unacknowledged messages. Before: frozen at 20 unacknowledged
@@ -591,6 +639,8 @@ production.
 | the default peer discovery budget | ten tries half a second apart is not enough for a cold start, and the nodes form more than one cluster without complaining | `target_cluster_size_hint` plus a retry budget of a minute |
 | `docker kill` to simulate a crash | it goes through the same daemon path as `docker stop`, so `restart: unless-stopped` leaves the container down | the fault injector starts the victim again itself |
 | trusting the .NET client's automatic recovery with a consumer | an acknowledgement for a delivery that predates the recovery is discarded silently, so the broker holds the prefetch window for ever and delivery stops | the consumer owns its reconnect, one generation per connection |
+| assuming the Java client's recovery is free | it survives a recovery, but the deliveries in flight are requeued and handled again — every time | the consumer deduplicates, and says so when it skips |
+| aiming a recovery test at the wrong node | stopping nodes the client is not connected to never closes its connection, so the test passes without exercising anything | the node hosting the client's own connection is the one to stop |
 | classic mirrored queues | removed in RabbitMQ 4 | quorum queues |
 | sharing a channel between threads | channels are not thread safe | one channel per consumer |
 | a bare trailing slash in the AMQP URL | the path is the vhost, so `.../` is the *empty* vhost; the Java client refuses to connect while Go and .NET quietly default to `/` | the vhost is spelled out as `/%2F` |
@@ -641,6 +691,7 @@ Each of these was run against the stack, not just reasoned about:
 | unroutable replay | shovelling dead letters through their original exchange lost 6 of 6 silently; with the alternate exchange the same replay landed 2 of 2 in `orders.unroutable` |
 | .NET consumer recovery | the fault that stalled it permanently now drains: 51 → 36 → 21 → 6 → 0 with 180 orders and 180 accounting entries, nothing unpublished |
 | reconciliation | all seven scenarios pass together: 60 orders each, every one recorded and persisted, nothing stranded, nothing unroutable |
+| Java consumer recovery | the same fault aimed at accounting's own node: 20 unacknowledged at the outage, queue back to zero afterwards, 35 orders recorded, and the requeued deliveries visible as `already recorded` skips |
 
 Most of the traps in the table above were found by running these tests, not by
 reading the documentation — including the two that contradict the obvious
