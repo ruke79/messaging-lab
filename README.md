@@ -49,6 +49,18 @@ make logs
 make verify             # no-loss test across a broker restart
 ```
 
+Flow control (below) has its own commands:
+
+```sh
+make start-scaled       # CONSUMER_REPLICAS of each consumer
+make burst              # N=60 orders at once, so there is a backlog to spread
+make distribution       # who did the work
+make consumers          # how many consumers the broker considers active
+make compare-prefetch   # what a large prefetch costs when a consumer is slow
+make compare-priority   # needs NOTIFY_MAX_PRIORITY, see below
+make reset-topology     # delete the queues so changed arguments apply
+```
+
 Management UI at <http://localhost:15672> (`demo` / `demo`); Prometheus metrics
 at <http://localhost:15692/metrics>.
 
@@ -63,6 +75,8 @@ at <http://localhost:15692/metrics>.
 | ordering | per partition | per queue |
 | durability | replication and in-sync replicas | quorum queues (Raft) |
 | flow control | `max.poll.records` | `basic.qos` prefetch |
+| scaling a consumer out | bounded by the partition count | add replicas, the queue does not care |
+| strict ordering while scaled | one consumer per partition | `x-single-active-consumer`, the rest stand by |
 | retention | a log kept for a time or a size | none, the queue drains |
 
 The one with the widest consequences is **reprocessing**. In Kafka a consumer
@@ -144,6 +158,110 @@ before its transaction commits, and the retry ladder redelivers by design. So
 skips anything it has already seen. At-least-once delivery plus a deduplicating
 consumer is the shape almost every real system ends up with.
 
+## Flow control
+
+Four knobs, all of them worth understanding before reaching for a bigger broker.
+Three are queue arguments, which means they are fixed when the queue is declared:
+changing one in `.env` needs `make reset-topology` before it has any effect.
+
+### Prefetch
+
+`basic.qos` bounds how many unacknowledged messages one consumer may hold.
+
+The intuitive story about a large prefetch — one consumer grabs the whole queue
+and starves its peers — turns out to be wrong. The broker rounds robin between
+every consumer that still has credit, so three identical consumers split a burst
+of 60 into 20/20/20 whether the prefetch is 1 or 60. Measured, both ways.
+
+What a large prefetch actually costs is visible only when the consumers are *not*
+equally fast. Prefetched messages are already committed to the consumer holding
+them and cannot be handed to a peer that has gone idle. `make compare-prefetch`
+runs three consumers at 50ms per order alongside one at 1000ms:
+
+| prefetch | wall clock for 60 orders | orders on the slow consumer |
+| --- | --- | --- |
+| 1 | 3s | 1 |
+| 60 | 16s | 15 |
+
+Same work, five times as long, because a quarter of the burst was committed up
+front to the consumer least able to handle it. This is the argument for a small
+prefetch: it is what lets the broker rebalance late, when it knows who is busy.
+
+### Competing consumers and single active consumer
+
+Scaling a consumer out is `deploy.replicas` and nothing else — one queue, several
+consumers, and the broker spreads the work. There is no partition count to
+outgrow, which is the sharpest difference from Kafka here: `CONSUMER_REPLICAS=30`
+needs no topology change at all.
+
+The cost is ordering, since two consumers work on the same queue at once.
+`x-single-active-consumer` buys it back: every replica subscribes, one is given
+the work, and the rest wait. `make consumers` shows the broker's own view.
+
+A burst of 60 across three replicas, same prefetch, only the argument differing:
+
+| | replica 1 | replica 2 | replica 3 |
+| --- | --- | --- | --- |
+| competing (accounting) | 20 | 20 | 20 |
+| single active (notify) | 60 | 0 | 0 |
+
+Stopping the active one promotes another within a second or two and the next
+burst lands entirely on it. So scaling out under this argument buys failover, not
+throughput.
+
+### Priority
+
+`x-max-priority` makes a queue reorder what it holds; the producer sets priority 5
+on high value orders. Two things to know before using it.
+
+It is **classic queues only** — a quorum queue rejects `x-max-priority` outright,
+so turning priority on costs the replication a quorum queue exists to give. The
+project handles this by deriving the queue type from the argument rather than
+letting the declare fail: `NOTIFY_MAX_PRIORITY` above 0 makes the notify queue
+classic.
+
+And it only reorders what is **still in the queue**. `make compare-priority`
+publishes 20 ordinary orders followed by 5 high value ones:
+
+| prefetch | positions the high value orders were handled at |
+| --- | --- |
+| 1 | 1–13, straight to the front |
+| 25 | 24–28, dead last |
+
+At prefetch 25 the consumer had already been handed everything, so priority had
+nothing left to sort. Priority and a large prefetch are mutually exclusive.
+
+### Bounded queues
+
+An unbounded queue is how a stuck consumer becomes a broker-wide memory alarm that
+blocks every publisher. `ACCOUNTING_MAX_LENGTH` sets `x-max-length` together with
+`x-overflow=reject-publish`, so a full queue refuses the publish instead of
+silently dropping the oldest message, which is what the default `drop-head` does.
+
+With the bound at 10 and accounting stopped, the pipeline behaves as intended: the
+dispatcher's confirms come back negative, it logs `broker refused …, a bounded
+queue is full`, and the rows stay in the outbox until accounting is back. Nothing
+is lost, and the backlog is in Postgres where there is room for it rather than in
+the broker.
+
+Two things that only turned up by running it:
+
+* **The bound is not exact on a quorum queue.** It is checked against committed
+  state, so publishes already in flight are admitted regardless. One at a time a
+  queue bounded at 10 settles at 11; a batch of 30 published before any confirm
+  came back put all 30 in. A classic queue bounded at 2 admits exactly 2, a quorum
+  queue admits 3. Treat `x-max-length` on a quorum queue as a bound plus whatever
+  is in flight.
+* **A refused batch is redelivered to the queues that accepted it.** One rejecting
+  queue nacks the whole batch, and the dispatcher republishes all of it every poll,
+  so an unbounded queue on the same routing key collects another copy each time.
+  With 35 orders placed, `notify` held 120 messages within a minute and 335 by the
+  time accounting was restarted. `accounting` deduplicates and so ends up correct;
+  `notify` does not, and would have sent the same notification hundreds of times.
+  Bounding one queue therefore turns duplicate delivery from a theoretical crash
+  window into a steady stream — which is the practical argument for making a
+  consumer idempotent whether or not its own queue is bounded.
+
 ## Traps this project is built to avoid
 
 Each of these is a default or a shortcut that works in a demo and bites in
@@ -152,14 +270,19 @@ production.
 | Trap | What happens | What this project does |
 | --- | --- | --- |
 | `autoAck` / `no_ack=true` | the broker forgets the message before it is handled | manual ack everywhere |
-| no `basic.qos` | one consumer is handed the whole queue and holds it in memory | `PREFETCH_COUNT`, default 20 |
+| no `basic.qos` | every message the broker has is committed to a consumer's memory, and none of it can be rebalanced to an idle peer | `PREFETCH_COUNT`, default 20 |
 | publish without confirms | a publish only means the bytes left the socket | confirm mode in the dispatcher |
 | publish without `mandatory` | an unroutable message vanishes | return listener logs it |
 | requeue on failure | a poison message spins at the head of the queue | reject without requeue |
 | one retry queue, many TTLs | head-of-line blocking in the retry path | one queue per delay |
 | dead letter back to the main exchange | every other consumer sees the retry | per consumer redeliver exchange |
 | ack before republishing | the message is gone if the process dies in between | confirm, then ack |
-| unbounded queues | a memory alarm blocks every publisher and the system stalls | see below |
+| unbounded queues | a memory alarm blocks every publisher and the system stalls | `x-max-length`, opt in per queue |
+| `x-overflow` left at its default | `drop-head` discards the oldest message to make room, which is silent loss | `reject-publish`, so the producer is told |
+| trusting `x-max-length` on a quorum queue | it is checked against committed state, so a batch in flight goes in over the bound | the outbox absorbs the overshoot |
+| a large prefetch on a priority queue | priority reorders the queue, and a large prefetch means the queue is empty | the two are documented as exclusive |
+| changing a queue argument in place | the declare fails with `PRECONDITION_FAILED` and the service crash loops | `make reset-topology` deletes them first |
+| a one-off `VAR=x docker compose up` | it applies to that container only, and is silently lost the next time compose recreates it | the switches live in `.env` |
 | classic mirrored queues | removed in RabbitMQ 4 | quorum queues |
 | sharing a channel between threads | channels are not thread safe | one channel per consumer |
 | a bare trailing slash in the AMQP URL | the path is the vhost, so `.../` is the *empty* vhost; the Java client refuses to connect while Go and .NET quietly default to `/` | the vhost is spelled out as `/%2F` |
@@ -167,13 +290,10 @@ production.
 
 ## What is deliberately not here
 
-* **Queue length limits.** `x-max-length` with `x-overflow=reject-publish` is what
-  keeps a stuck consumer from turning into a broker-wide memory alarm. It is worth
-  adding as an exercise, along with watching the alarm block publishers.
-* **Prefetch tuning, priorities and single active consumer.** `basic.qos` is set
-  but not tuned; comparing throughput and fairness at different values, and
-  turning on single active consumer to get strict ordering, is the natural next
-  step.
+* **The memory alarm itself.** Bounded queues keep one queue from causing it, but
+  watching an alarm block every publisher broker-wide — and seeing that a blocked
+  publisher looks like a hang rather than an error — needs the broker's memory
+  watermark lowered on purpose.
 * **A cluster.** Everything is declared as a quorum queue, but there is one node,
   so nothing is actually replicated. Running three nodes and killing one is where
   quorum queues start earning their name.
@@ -194,9 +314,17 @@ Each of these was run against the stack, not just reasoned about:
 | retry ladder | attempt 0 failed, retried after exactly 5s, failed, retried after 30s, succeeded on attempt 2 |
 | giving up | an unparseable order was rejected by both consumers and arrived twice in `orders.dead`, with `x-death` naming the queue and `reason=rejected` |
 | no loss | 100 orders placed while the broker was stopped and started mid-run: 100 recorded, 0 left unpublished, 100 persisted |
+| competing consumers | a burst of 60 split 20/20/20 across three accounting replicas, and again across three notify replicas |
+| single active consumer | the same burst went 60/0/0; the broker reported 1 of 3 consumers active; stopping it promoted another, which took the next burst whole |
+| prefetch | 60 orders with one slow consumer took 3s at prefetch 1 and 16s at prefetch 60, the slow one going from 1 order to 15 |
+| priority | 5 high value orders published last were handled first at prefetch 1, and last of all at prefetch 25 |
+| bounded queue | with `x-max-length=10` and accounting stopped, the dispatcher was refused, retried, and left the events in the outbox; restarting accounting drained the queue and cleared the outbox to 0 |
+| quorum bound is soft | bounded at 10, one publish at a time settles at 11; a batch of 30 in flight all went in |
 
-The last two traps in the table above were found by running that no-loss test, not
-by reading the documentation.
+Most of the traps in the table above were found by running these tests, not by
+reading the documentation — including the two that contradict the obvious
+expectation: prefetch does not make one consumer hoard a queue, and `x-max-length`
+on a quorum queue is not a hard bound.
 
 ## Layout
 
@@ -206,5 +334,7 @@ src/accounting/     Kotlin: retry ladder, idempotency, Postgres
 src/notify/         C#: prefetch, manual ack, routing key driven behaviour
 src/rabbitmq/       broker image with the Prometheus plugin enabled
 src/postgres/       schema for orders, outbox, and consumer bookkeeping
-test/               no-loss verification across a broker restart
+test/               no-loss, prefetch and priority verification
+compose.scale.yaml      replicas of each consumer
+compose.straggler.yaml  one deliberately slow consumer, for the prefetch test
 ```

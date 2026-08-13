@@ -138,12 +138,16 @@ func placeOrder(db *sql.DB) http.HandlerFunc {
 		// order.# so it sees every order; notify binds order.placed.# so it never
 		// sees a cancellation. Neither of them filters anything itself.
 		routingKey := "order.placed"
+		// Priority is ignored unless the destination queue was declared with
+		// x-max-priority, which is why it can be set unconditionally here.
+		var priority uint8
 		if order.AmountUnits >= threshold {
 			routingKey = "order.placed.high_value"
+			priority = 5
 		}
 
 		messageID := uuid.NewString()
-		if err := RecordOrder(r.Context(), db, order, messageID, routingKey); err != nil {
+		if err := RecordOrder(r.Context(), db, order, messageID, routingKey, priority); err != nil {
 			logger.Error("cannot record the order", slog.Any("error", err))
 			http.Error(w, "could not record the order", http.StatusInternalServerError)
 			return

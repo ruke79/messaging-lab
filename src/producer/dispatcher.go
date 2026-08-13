@@ -75,11 +75,17 @@ func (d *Dispatcher) dispatchBatch(ctx context.Context) error {
 			true,  // mandatory: tell us when nothing is bound for this key
 			false, // immediate is unsupported by modern brokers
 			amqp.Publishing{
-				MessageId:    row.MessageID,
-				ContentType:  "application/json",
+				MessageId:   row.MessageID,
+				ContentType: "application/json",
+				// Persistent alone does not make a message safe: it has to land in a
+				// durable queue, and the publish has to be confirmed. All three here.
 				DeliveryMode: amqp.Persistent,
-				Timestamp:    time.Now(),
-				Body:         row.Payload,
+				// Only honoured by a queue declared with x-max-priority, and only over
+				// what is still in the queue. Anything already prefetched by a consumer
+				// has left the ordering behind.
+				Priority:  row.Priority,
+				Timestamp: time.Now(),
+				Body:      row.Payload,
 			})
 		if err != nil {
 			return fmt.Errorf("publish %s: %w", row.MessageID, err)
@@ -96,7 +102,10 @@ func (d *Dispatcher) dispatchBatch(ctx context.Context) error {
 			return fmt.Errorf("waiting for confirm of %s: %w", published[i], err)
 		}
 		if !acked {
-			return fmt.Errorf("broker refused %s", published[i])
+			// A queue at x-max-length with reject-publish nacks here. The batch stays
+			// in the outbox, so the backlog becomes the producer's problem rather than
+			// the broker's memory.
+			return fmt.Errorf("broker refused %s, a bounded queue is full", published[i])
 		}
 	}
 

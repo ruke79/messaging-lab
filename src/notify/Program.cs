@@ -7,6 +7,8 @@ using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
 
 const string ConsumerName = "notify";
+// Which replica this is, so a scaled group can be told apart in the logs.
+var instance = Environment.GetEnvironmentVariable("HOSTNAME") ?? "single";
 
 using var loggerFactory = LoggerFactory.Create(builder => builder.AddSimpleConsole(options =>
 {
@@ -20,6 +22,11 @@ var amqpUrl = Environment.GetEnvironmentVariable("RABBITMQ_URL")
 var prefetch = ushort.TryParse(Environment.GetEnvironmentVariable("PREFETCH_COUNT"), out var configured)
     ? configured
     : (ushort)20;
+// A consumer that finishes instantly leaves nothing in the queue, and prefetch and
+// priority are only visible when there is a backlog to spread out or to reorder.
+var processingDelay = int.TryParse(Environment.GetEnvironmentVariable("PROCESSING_DELAY_MS"), out var delay)
+    ? delay
+    : 0;
 
 using var stopping = new CancellationTokenSource();
 Console.CancelKeyPress += (_, eventArgs) =>
@@ -80,13 +87,18 @@ consumer.ReceivedAsync += async (_, delivered) =>
     var channelName = delivered.RoutingKey.EndsWith(".high_value", StringComparison.Ordinal)
         ? "phone call"
         : "email";
-    Log.OrderNotified(logger, order.CustomerId, order.OrderId, channelName);
+    if (processingDelay > 0)
+    {
+        await Task.Delay(processingDelay, stopping.Token);
+    }
+
+    Log.OrderNotified(logger, instance, order.CustomerId, order.OrderId, channelName);
 
     await channel.BasicAckAsync(delivered.DeliveryTag, false, stopping.Token);
 };
 
 await channel.BasicConsumeAsync(ConsumerName, autoAck: false, consumer, stopping.Token);
-Log.Consuming(logger, ConsumerName, prefetch);
+Log.Consuming(logger, ConsumerName, instance, prefetch);
 
 try
 {

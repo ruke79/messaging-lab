@@ -16,6 +16,7 @@ CREATE TABLE outbox (
     message_id   TEXT PRIMARY KEY,
     routing_key  TEXT        NOT NULL,
     payload      JSONB       NOT NULL,
+    priority     SMALLINT    NOT NULL DEFAULT 0,
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     published_at TIMESTAMPTZ
 );

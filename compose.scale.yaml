@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Scaled consumers. Dropping container_name is what makes replicas possible at
+# all; with it set, compose can only ever run one.
+#
+#   docker compose --env-file .env -f compose.yaml -f compose.scale.yaml up -d
+#
+# accounting competes for its queue, so replicas buy throughput. notify buys
+# throughput too unless NOTIFY_SINGLE_ACTIVE_CONSUMER is on, in which case the
+# extra replicas sit idle waiting to take over.
+
+services:
+  accounting:
+    container_name: !reset null
+    deploy:
+      replicas: ${CONSUMER_REPLICAS}
+
+  notify:
+    container_name: !reset null
+    deploy:
+      replicas: ${CONSUMER_REPLICAS}

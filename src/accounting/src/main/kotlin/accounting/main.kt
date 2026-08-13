@@ -22,6 +22,9 @@ import kotlin.system.exitProcess
 
 const val CONSUMER = "accounting"
 
+/** Which replica this is, so a scaled group can be told apart in the logs. */
+val INSTANCE: String = System.getenv("HOSTNAME") ?: "single"
+
 private val logger: Logger = LogManager.getLogger(CONSUMER)
 private val mapper = jacksonObjectMapper()
     .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
@@ -49,6 +52,9 @@ fun main() {
         exitProcess(1)
     }
     val prefetch = System.getenv("PREFETCH_COUNT")?.toIntOrNull() ?: 20
+    // Stands in for work that takes real time, so the effect of prefetch and of
+    // adding replicas is visible instead of being lost in the noise.
+    val processingDelay = System.getenv("PROCESSING_DELAY_MS")?.toLongOrNull() ?: 0L
 
     val factory = ConnectionFactory().apply {
         setUri(amqpUrl)
@@ -78,14 +84,17 @@ fun main() {
         done.countDown()
     })
 
-    channel.basicConsume(CONSUMER, false, Handler(channel, database))
-    logger.info("consuming $CONSUMER with prefetch $prefetch")
+    channel.basicConsume(CONSUMER, false, Handler(channel, database, processingDelay))
+    logger.info("consuming $CONSUMER as $INSTANCE with prefetch $prefetch")
 
     done.await()
 }
 
-private class Handler(private val channel: Channel, private val database: Connection) :
-    DefaultConsumer(channel) {
+private class Handler(
+    private val channel: Channel,
+    private val database: Connection,
+    private val processingDelay: Long,
+) : DefaultConsumer(channel) {
 
     override fun handleDelivery(
         consumerTag: String,
@@ -120,9 +129,12 @@ private class Handler(private val channel: Channel, private val database: Connec
                 throw SQLException("order ${order.orderId} asked to fail on attempt $attempt")
             }
 
+            if (processingDelay > 0) {
+                Thread.sleep(processingDelay)
+            }
             record(messageId, order)
             channel.basicAck(envelope.deliveryTag, false)
-            logger.info("recorded order ${order.orderId} on attempt $attempt")
+            logger.info("$INSTANCE recorded order ${order.orderId} on attempt $attempt")
         } catch (e: SQLException) {
             retryOrGiveUp(envelope, properties, body, order, attempt, e)
         }

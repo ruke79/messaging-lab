@@ -67,15 +67,27 @@ func (b *Broker) Channel() (*amqp.Channel, error) {
 
 // Connect blocks until the broker answers, so startup does not depend on compose
 // having brought RabbitMQ up first.
+//
+// Every failure is logged rather than only the last one. A queue that already
+// exists with different arguments fails here with PRECONDITION_FAILED and will
+// never succeed, and silence for the length of the retry budget makes that look
+// like a slow broker instead of a misconfiguration.
 func (b *Broker) Connect() error {
+	const attempts = 30
+
 	var lastErr error
-	for attempt := 1; attempt <= 30; attempt++ {
+	for attempt := 1; attempt <= attempts; attempt++ {
 		if _, lastErr = b.Channel(); lastErr == nil {
 			return nil
 		}
+		b.Logger.Warn("cannot use the broker yet",
+			slog.Int("attempt", attempt),
+			slog.Int("of", attempts),
+			slog.Any("error", lastErr))
 		time.Sleep(time.Second)
 	}
-	return fmt.Errorf("after 30 attempts: %w", lastErr)
+
+	return fmt.Errorf("after %d attempts: %w", attempts, lastErr)
 }
 
 func (b *Broker) Close() {

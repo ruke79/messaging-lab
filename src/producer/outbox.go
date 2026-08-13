@@ -21,6 +21,7 @@ type OutboxRow struct {
 	MessageID  string
 	RoutingKey string
 	Payload    []byte
+	Priority   uint8
 }
 
 // RecordOrder writes the order and the event that announces it in one
@@ -28,7 +29,7 @@ type OutboxRow struct {
 // rewind, so an event that was never published can never be recovered from the
 // broker. Committing both together means the event is durable the moment the
 // order is, and publishing becomes a separate, retryable step.
-func RecordOrder(ctx context.Context, db *sql.DB, order Order, messageID, routingKey string) error {
+func RecordOrder(ctx context.Context, db *sql.DB, order Order, messageID, routingKey string, priority uint8) error {
 	payload, err := json.Marshal(order)
 	if err != nil {
 		return fmt.Errorf("marshal order: %w", err)
@@ -48,8 +49,8 @@ func RecordOrder(ctx context.Context, db *sql.DB, order Order, messageID, routin
 	}
 
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO outbox (message_id, routing_key, payload) VALUES ($1, $2, $3)`,
-		messageID, routingKey, payload); err != nil {
+		`INSERT INTO outbox (message_id, routing_key, payload, priority) VALUES ($1, $2, $3, $4)`,
+		messageID, routingKey, payload, priority); err != nil {
 		return fmt.Errorf("insert outbox: %w", err)
 	}
 
@@ -60,7 +61,7 @@ func RecordOrder(ctx context.Context, db *sql.DB, order Order, messageID, routin
 // dispatcher run without two of them claiming the same row.
 func ClaimUnpublished(ctx context.Context, tx *sql.Tx, limit int) ([]OutboxRow, error) {
 	rows, err := tx.QueryContext(ctx,
-		`SELECT message_id, routing_key, payload FROM outbox
+		`SELECT message_id, routing_key, payload, priority FROM outbox
 		 WHERE published_at IS NULL
 		 ORDER BY created_at
 		 LIMIT $1
@@ -73,7 +74,7 @@ func ClaimUnpublished(ctx context.Context, tx *sql.Tx, limit int) ([]OutboxRow, 
 	var claimed []OutboxRow
 	for rows.Next() {
 		var row OutboxRow
-		if err := rows.Scan(&row.MessageID, &row.RoutingKey, &row.Payload); err != nil {
+		if err := rows.Scan(&row.MessageID, &row.RoutingKey, &row.Payload, &row.Priority); err != nil {
 			return nil, fmt.Errorf("scan outbox: %w", err)
 		}
 		claimed = append(claimed, row)

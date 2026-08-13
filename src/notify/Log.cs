@@ -11,14 +11,14 @@ internal static partial class Log
     [LoggerMessage(
         Level = LogLevel.Information,
         EventName = "notify.consuming",
-        Message = "Consuming {queue} with prefetch {prefetch}")]
-    public static partial void Consuming(ILogger logger, string queue, ushort prefetch);
+        Message = "Consuming {queue} as {instance} with prefetch {prefetch}")]
+    public static partial void Consuming(ILogger logger, string queue, string instance, ushort prefetch);
 
     [LoggerMessage(
         Level = LogLevel.Information,
         EventName = "notify.order.notified",
-        Message = "Notifying customer {customerId} about order {orderId} by {channel}")]
-    public static partial void OrderNotified(ILogger logger, string customerId, string orderId, string channel);
+        Message = "{instance} notifying customer {customerId} about order {orderId} by {channel}")]
+    public static partial void OrderNotified(ILogger logger, string instance, string customerId, string orderId, string channel);
 
     [LoggerMessage(
         Level = LogLevel.Error,

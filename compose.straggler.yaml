@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# One deliberately slow accounting consumer, alongside the fast replicas from
+# compose.scale.yaml.
+#
+#   docker compose --env-file .env -f compose.yaml -f compose.scale.yaml \
+#       -f compose.straggler.yaml up -d
+#
+# This exists because a group of identical consumers shows nothing about prefetch:
+# the broker rounds robin between every consumer that has credit, so the work is
+# split evenly whatever the prefetch is. What a high prefetch actually costs is
+# only visible when the consumers are not equally fast — see test/compare-prefetch.sh.
+
+services:
+  straggler:
+    extends:
+      file: compose.yaml
+      service: accounting
+    container_name: straggler
+    environment:
+      - PROCESSING_DELAY_MS=${STRAGGLER_DELAY_MS:-1000}
