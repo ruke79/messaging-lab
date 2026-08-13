@@ -1,0 +1,5 @@
+build/
+.gradle/
+bin/
+obj/
+src/producer/producer

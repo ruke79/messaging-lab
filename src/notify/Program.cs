@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: Apache-2.0
+
+using System.Text.Json;
+using Microsoft.Extensions.Logging;
+using Notify;
+using RabbitMQ.Client;
+using RabbitMQ.Client.Events;
+
+const string ConsumerName = "notify";
+
+using var loggerFactory = LoggerFactory.Create(builder => builder.AddSimpleConsole(options =>
+{
+    options.SingleLine = true;
+    options.TimestampFormat = "yyyy-MM-dd HH:mm:ss ";
+}));
+var logger = loggerFactory.CreateLogger(ConsumerName);
+
+var amqpUrl = Environment.GetEnvironmentVariable("RABBITMQ_URL")
+    ?? throw new InvalidOperationException("RABBITMQ_URL is not set.");
+var prefetch = ushort.TryParse(Environment.GetEnvironmentVariable("PREFETCH_COUNT"), out var configured)
+    ? configured
+    : (ushort)20;
+
+using var stopping = new CancellationTokenSource();
+Console.CancelKeyPress += (_, eventArgs) =>
+{
+    eventArgs.Cancel = true;
+    stopping.Cancel();
+};
+AppDomain.CurrentDomain.ProcessExit += (_, _) => stopping.Cancel();
+
+// The producer emits camelCase JSON; the General default would match nothing.
+var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+
+var factory = new ConnectionFactory
+{
+    Uri = new Uri(amqpUrl),
+    ClientProvidedName = ConsumerName,
+    // Reconnect on its own, but do not recreate topology: the producer owns that.
+    AutomaticRecoveryEnabled = true,
+    TopologyRecoveryEnabled = true
+};
+
+await using var connection = await ConnectAsync(factory, logger, stopping.Token);
+await using var channel = await connection.CreateChannelAsync(cancellationToken: stopping.Token);
+
+// A consumer with no prefetch limit is handed the whole queue, which starves its
+// peers and holds every one of those messages in this process's memory.
+await channel.BasicQosAsync(0, prefetch, false, stopping.Token);
+
+var consumer = new AsyncEventingBasicConsumer(channel);
+consumer.ReceivedAsync += async (_, delivered) =>
+{
+    var messageId = delivered.BasicProperties.MessageId ?? delivered.DeliveryTag.ToString();
+
+    Order? order;
+    try
+    {
+        order = JsonSerializer.Deserialize<Order>(delivered.Body.Span, json);
+    }
+    catch (JsonException e)
+    {
+        // Retrying will not make this parse. Rejecting without requeue hands it to
+        // the queue's dead letter exchange instead of putting it back at the head.
+        Log.OrderRejected(logger, messageId, e.Message);
+        await channel.BasicRejectAsync(delivered.DeliveryTag, false, stopping.Token);
+        return;
+    }
+
+    if (order is null || string.IsNullOrEmpty(order.OrderId))
+    {
+        Log.OrderRejected(logger, messageId, "it carries no order id");
+        await channel.BasicRejectAsync(delivered.DeliveryTag, false, stopping.Token);
+        return;
+    }
+
+    // This consumer has no retry ladder on purpose: sending a notification twice is
+    // cheaper than building one, and the routing key already tells it whether the
+    // order is worth escalating.
+    var channelName = delivered.RoutingKey.EndsWith(".high_value", StringComparison.Ordinal)
+        ? "phone call"
+        : "email";
+    Log.OrderNotified(logger, order.CustomerId, order.OrderId, channelName);
+
+    await channel.BasicAckAsync(delivered.DeliveryTag, false, stopping.Token);
+};
+
+await channel.BasicConsumeAsync(ConsumerName, autoAck: false, consumer, stopping.Token);
+Log.Consuming(logger, ConsumerName, prefetch);
+
+try
+{
+    await Task.Delay(Timeout.Infinite, stopping.Token);
+}
+catch (OperationCanceledException)
+{
+    Log.ShuttingDown(logger);
+}
+
+static async Task<IConnection> ConnectAsync(ConnectionFactory factory, ILogger logger, CancellationToken token)
+{
+    for (var attempt = 1; attempt <= 30; attempt++)
+    {
+        try
+        {
+            return await factory.CreateConnectionAsync(token);
+        }
+        catch (Exception e) when (attempt < 30)
+        {
+            Log.BrokerUnreachable(logger, e.Message);
+            await Task.Delay(TimeSpan.FromSeconds(1), token);
+        }
+    }
+
+    throw new InvalidOperationException("RabbitMQ was not reachable after 30 attempts.");
+}
+
+internal sealed record Order(
+    string OrderId,
+    string CustomerId,
+    long AmountUnits,
+    string Currency,
+    string State);

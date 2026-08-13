@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Usage:
+#   make start
+#   make place-order
+#   make topology
+
+services:
+  rabbitmq:
+    build:
+      context: ./
+      dockerfile: ./src/rabbitmq/Dockerfile
+    image: rabbitmq-order-pipeline:rabbitmq
+    container_name: rabbitmq
+    hostname: rabbitmq
+    restart: unless-stopped
+    environment:
+      - RABBITMQ_DEFAULT_USER=${RABBITMQ_USER}
+      - RABBITMQ_DEFAULT_PASS=${RABBITMQ_PASSWORD}
+    ports:
+      - "${RABBITMQ_PORT}:5672"
+      - "${RABBITMQ_MANAGEMENT_PORT}:15672"
+      - "${RABBITMQ_METRICS_PORT}:15692"
+    healthcheck:
+      test: rabbitmq-diagnostics -q check_running && rabbitmq-diagnostics -q check_local_alarms
+      start_period: 20s
+      interval: 10s
+      timeout: 15s
+      retries: 12
+    logging: &logging
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  orders-db:
+    image: postgres:18.4
+    container_name: orders-db
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB}
+    volumes:
+      - ./src/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}
+      start_period: 10s
+      interval: 5s
+      timeout: 10s
+      retries: 12
+    logging: *logging
+
+  # Owns the topology and turns recorded orders into published events.
+  producer:
+    build:
+      context: ./
+      dockerfile: ./src/producer/Dockerfile
+    image: rabbitmq-order-pipeline:producer
+    container_name: producer
+    restart: unless-stopped
+    environment:
+      - RABBITMQ_URL
+      - DB_URL
+      - ORDERS_EXCHANGE
+      - DEAD_EXCHANGE
+      - HIGH_VALUE_THRESHOLD
+      - PRODUCER_PORT
+      - OUTBOX_BATCH_SIZE
+      - OUTBOX_POLL_INTERVAL
+      - OUTBOX_CONFIRM_TIMEOUT
+    ports:
+      - "${PRODUCER_PORT}:${PRODUCER_PORT}"
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      orders-db:
+        condition: service_healthy
+    logging: *logging
+
+  # Binds order.# so it sees every order, and retries what a restart could fix.
+  accounting:
+    build:
+      context: ./
+      dockerfile: ./src/accounting/Dockerfile
+      args:
+        OTEL_JAVA_AGENT_VERSION: ${OTEL_JAVA_AGENT_VERSION:-2.29.0}
+    image: rabbitmq-order-pipeline:accounting
+    container_name: accounting
+    restart: unless-stopped
+    environment:
+      - RABBITMQ_URL
+      - DEAD_EXCHANGE
+      - PREFETCH_COUNT
+      - JDBC_URL=jdbc:postgresql://${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}?user=${POSTGRES_USER}&password=${POSTGRES_PASSWORD}
+      - OTEL_SERVICE_NAME=accounting
+      - OTEL_TRACES_EXPORTER=none
+      - OTEL_METRICS_EXPORTER=none
+      - OTEL_LOGS_EXPORTER=none
+    depends_on:
+      producer:
+        condition: service_started
+      rabbitmq:
+        condition: service_healthy
+      orders-db:
+        condition: service_healthy
+    logging: *logging
+
+  # Binds order.placed.# so a cancellation never reaches it.
+  notify:
+    build:
+      context: ./
+      dockerfile: ./src/notify/Dockerfile
+    image: rabbitmq-order-pipeline:notify
+    container_name: notify
+    restart: unless-stopped
+    environment:
+      - RABBITMQ_URL
+      - PREFETCH_COUNT
+    depends_on:
+      producer:
+        condition: service_started
+      rabbitmq:
+        condition: service_healthy
+    logging: *logging

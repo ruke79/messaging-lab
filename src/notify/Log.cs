@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: Apache-2.0
+
+using Microsoft.Extensions.Logging;
+
+namespace Notify;
+
+// Source generated so the arguments are only evaluated when the level is enabled,
+// which the Release analyzer settings insist on.
+internal static partial class Log
+{
+    [LoggerMessage(
+        Level = LogLevel.Information,
+        EventName = "notify.consuming",
+        Message = "Consuming {queue} with prefetch {prefetch}")]
+    public static partial void Consuming(ILogger logger, string queue, ushort prefetch);
+
+    [LoggerMessage(
+        Level = LogLevel.Information,
+        EventName = "notify.order.notified",
+        Message = "Notifying customer {customerId} about order {orderId} by {channel}")]
+    public static partial void OrderNotified(ILogger logger, string customerId, string orderId, string channel);
+
+    [LoggerMessage(
+        Level = LogLevel.Error,
+        EventName = "notify.order.rejected",
+        Message = "Rejecting {messageId} to the dead letter exchange: {reason}")]
+    public static partial void OrderRejected(ILogger logger, string messageId, string reason);
+
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        EventName = "notify.broker.unreachable",
+        Message = "RabbitMQ is not reachable yet ({reason}), retrying")]
+    public static partial void BrokerUnreachable(ILogger logger, string reason);
+
+    [LoggerMessage(
+        Level = LogLevel.Information,
+        EventName = "notify.shutdown",
+        Message = "Shutdown requested, stopping the consumer")]
+    public static partial void ShuttingDown(ILogger logger);
+}

@@ -1,0 +1,225 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package accounting
+
+import com.fasterxml.jackson.databind.DeserializationFeature
+import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import com.rabbitmq.client.AMQP
+import com.rabbitmq.client.Channel
+import com.rabbitmq.client.ConnectionFactory
+import com.rabbitmq.client.DefaultConsumer
+import com.rabbitmq.client.Envelope
+import org.apache.logging.log4j.LogManager
+import org.apache.logging.log4j.Logger
+import java.sql.Connection
+import java.sql.DriverManager
+import java.sql.SQLException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.system.exitProcess
+
+const val CONSUMER = "accounting"
+
+private val logger: Logger = LogManager.getLogger(CONSUMER)
+private val mapper = jacksonObjectMapper()
+    .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+
+/** The ladder has to match the retry queues the producer declared. */
+val backoff = listOf("5s", "30s", "5m")
+
+data class Order(
+    val orderId: String = "",
+    val customerId: String = "",
+    val amountUnits: Long = 0,
+    val currency: String = "",
+    val state: String = "",
+    /** Set by the test endpoint to make this order fail a given number of times. */
+    val failTimes: Int = 0,
+)
+
+fun main() {
+    val amqpUrl = System.getenv("RABBITMQ_URL") ?: run {
+        logger.error("RABBITMQ_URL is not supplied")
+        exitProcess(1)
+    }
+    val dbUrl = System.getenv("JDBC_URL") ?: run {
+        logger.error("JDBC_URL is not supplied")
+        exitProcess(1)
+    }
+    val prefetch = System.getenv("PREFETCH_COUNT")?.toIntOrNull() ?: 20
+
+    val factory = ConnectionFactory().apply {
+        setUri(amqpUrl)
+        // Recover from a dropped connection without losing the consumer, but leave
+        // topology alone: the producer owns it.
+        isAutomaticRecoveryEnabled = true
+        isTopologyRecoveryEnabled = true
+    }
+
+    val database = connectDatabase(dbUrl)
+    val connection = factory.newConnection(CONSUMER)
+    val channel = connection.createChannel()
+
+    // Without this the broker pushes the whole queue at one consumer, which both
+    // starves its peers and holds every one of those messages in its memory.
+    channel.basicQos(prefetch)
+    // Needed so a copy sent to a retry queue can be confirmed durable before the
+    // original delivery is acknowledged.
+    channel.confirmSelect()
+
+    val done = CountDownLatch(1)
+    Runtime.getRuntime().addShutdownHook(Thread {
+        logger.info("shutdown requested, stopping the consumer")
+        runCatching { channel.close() }
+        runCatching { connection.close() }
+        runCatching { database.close() }
+        done.countDown()
+    })
+
+    channel.basicConsume(CONSUMER, false, Handler(channel, database))
+    logger.info("consuming $CONSUMER with prefetch $prefetch")
+
+    done.await()
+}
+
+private class Handler(private val channel: Channel, private val database: Connection) :
+    DefaultConsumer(channel) {
+
+    override fun handleDelivery(
+        consumerTag: String,
+        envelope: Envelope,
+        properties: AMQP.BasicProperties,
+        body: ByteArray,
+    ) {
+        val messageId = properties.messageId ?: envelope.deliveryTag.toString()
+        val attempt = (properties.headers?.get("x-retry-attempt") as? Number)?.toInt() ?: 0
+
+        val order = try {
+            mapper.readValue(body, Order::class.java)
+        } catch (e: Exception) {
+            // No number of retries turns this into an order. Rejecting without
+            // requeue hands it to the queue's dead letter exchange, and the broker
+            // records why in the x-death header.
+            logger.error("rejecting $messageId, it is not an order", e)
+            channel.basicReject(envelope.deliveryTag, false)
+            return
+        }
+
+        try {
+            if (alreadyProcessed(messageId)) {
+                logger.info("skipping $messageId for order ${order.orderId}, already recorded")
+                channel.basicAck(envelope.deliveryTag, false)
+                return
+            }
+
+            // A retry ladder means a message can arrive more than once, so failing
+            // on purpose has to stop once the ladder has done its job.
+            if (order.failTimes > attempt) {
+                throw SQLException("order ${order.orderId} asked to fail on attempt $attempt")
+            }
+
+            record(messageId, order)
+            channel.basicAck(envelope.deliveryTag, false)
+            logger.info("recorded order ${order.orderId} on attempt $attempt")
+        } catch (e: SQLException) {
+            retryOrGiveUp(envelope, properties, body, order, attempt, e)
+        }
+    }
+
+    private fun retryOrGiveUp(
+        envelope: Envelope,
+        properties: AMQP.BasicProperties,
+        body: ByteArray,
+        order: Order,
+        attempt: Int,
+        cause: Exception,
+    ) {
+        val next = properties.builder()
+            .headers((properties.headers ?: emptyMap()) + mapOf("x-retry-attempt" to attempt + 1))
+            .deliveryMode(2)
+            .build()
+
+        val target = if (attempt < backoff.size) {
+            "$CONSUMER.retry.${backoff[attempt]}"
+        } else {
+            null
+        }
+
+        if (target == null) {
+            logger.error("giving up on order ${order.orderId} after $attempt attempts", cause)
+            channel.basicPublish(deadExchange(), "dead.$CONSUMER", next, body)
+        } else {
+            logger.warn("order ${order.orderId} failed on attempt $attempt, retrying via $target", cause)
+            // Default exchange with the queue name as the routing key delivers
+            // straight into that queue.
+            channel.basicPublish("", target, next, body)
+        }
+
+        // Confirm the copy is durable before releasing the original, otherwise a
+        // crash in between drops the order entirely.
+        channel.waitForConfirmsOrDie(CONFIRM_TIMEOUT_MS)
+        channel.basicAck(envelope.deliveryTag, false)
+    }
+
+    private fun alreadyProcessed(messageId: String): Boolean =
+        database.prepareStatement(
+            "SELECT 1 FROM processed_message WHERE message_id = ? AND consumer = ?"
+        ).use { statement ->
+            statement.setString(1, messageId)
+            statement.setString(2, CONSUMER)
+            statement.executeQuery().use { it.next() }
+        }
+
+    /**
+     * The entry and the record of having handled the message commit together, so a
+     * redelivery after the ack was lost cannot double count the order.
+     */
+    private fun record(messageId: String, order: Order) {
+        database.autoCommit = false
+        try {
+            database.prepareStatement(
+                "INSERT INTO accounting_entry (order_id, amount_units, currency) VALUES (?, ?, ?) " +
+                    "ON CONFLICT (order_id) DO NOTHING"
+            ).use { statement ->
+                statement.setString(1, order.orderId)
+                statement.setLong(2, order.amountUnits)
+                statement.setString(3, order.currency)
+                statement.executeUpdate()
+            }
+            database.prepareStatement(
+                "INSERT INTO processed_message (message_id, consumer) VALUES (?, ?) " +
+                    "ON CONFLICT (message_id) DO NOTHING"
+            ).use { statement ->
+                statement.setString(1, messageId)
+                statement.setString(2, CONSUMER)
+                statement.executeUpdate()
+            }
+            database.commit()
+        } catch (e: SQLException) {
+            database.rollback()
+            throw e
+        } finally {
+            database.autoCommit = true
+        }
+    }
+}
+
+private const val CONFIRM_TIMEOUT_MS = 10_000L
+
+private fun deadExchange(): String = System.getenv("DEAD_EXCHANGE") ?: "orders.dead"
+
+private fun connectDatabase(url: String): Connection {
+    var last: Exception? = null
+    repeat(30) {
+        try {
+            return DriverManager.getConnection(url)
+        } catch (e: SQLException) {
+            last = e
+            TimeUnit.SECONDS.sleep(1)
+        }
+    }
+    logger.error("cannot reach the database", last)
+    exitProcess(1)
+}
