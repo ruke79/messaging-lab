@@ -198,6 +198,34 @@ alarm-off:
 	@$(RABBIT) rabbitmqctl set_vm_memory_high_watermark 0.6
 	@echo "watermark back to 0.6"
 
+# The other alarm. Setting the required free space above what the disk actually has
+# raises it immediately, without filling anything up.
+.PHONY: disk-alarm-on
+disk-alarm-on:
+	@$(RABBIT) rabbitmqctl set_disk_free_limit $${LIMIT:-100GB}
+	@echo "disk alarm raised on this node"
+
+.PHONY: disk-alarm-off
+disk-alarm-off:
+	@$(RABBIT) rabbitmqctl set_disk_free_limit $${LIMIT:-50MB}
+	@echo "disk free limit back to 50MB"
+
+# --- phase 10: tracing ------------------------------------------------------
+
+COMPOSE_TRACING = -f compose.yaml -f compose.tracing.yaml
+
+.PHONY: start-traced
+start-traced:
+	$(DOCKER_COMPOSE) $(COMPOSE_ENV) $(COMPOSE_TRACING) up --detach --remove-orphans
+	@echo ""
+	@echo "Jaeger UI: http://localhost:$${JAEGER_UI_PORT:-16686}"
+	@echo "Then: make place-retrying && make trace ARGS=--longest"
+
+# The newest trace as a tree, so the point is visible without a browser.
+.PHONY: trace
+trace:
+	@./test/show-trace.sh $${ARGS:-}
+
 # --- phase 9: partitions ----------------------------------------------------
 
 # Splits the cluster without stopping anything, which a stopped node cannot imitate.

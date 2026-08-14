@@ -79,6 +79,10 @@ make compare-stream     # queue versus stream, end to end
 make partition          # split the cluster with every node still running
 make partition-status
 make heal
+make disk-alarm-on      # the other alarm, make disk-alarm-off to clear it
+
+make start-traced       # adds Jaeger at http://localhost:16686
+make trace ARGS=--longest
 ```
 
 Management UI at <http://localhost:15672> (`demo` / `demo`); Prometheus metrics
@@ -651,6 +655,90 @@ indefinitely. After: `51 → 36 → 21 → 6 → 0` as the nodes came back, the 
 deliveries logged as skipped, and 180 orders reconciling against 180 accounting entries
 with nothing left unpublished.
 
+## Both alarms, and what they share
+
+Chapter six raised a memory alarm; the other one behaves the same way, which is worth
+knowing precisely because it is boring.
+
+```sh
+make disk-alarm-on      # LIMIT=100GB, i.e. more free space than the disk has
+make disk-alarm-off
+```
+
+Setting the required free space above what the disk actually has raises the alarm
+immediately, without filling anything. What follows is identical to the memory case in
+every observable way: publishers blocked cluster-wide, consumers unaffected — 20
+messages drained to zero with the alarm still up — and the same nothing from the client
+except the notification the producer now listens for. Only the reason differs:
+
+```
+level=WARN msg="the broker blocked this connection, publishes will not be
+  confirmed until it clears" reason="low on disk"
+```
+
+That single word is the entire difference between the two, which is an argument for
+logging `connection.blocked` rather than inferring the cause from what the broker is
+short of.
+
+## Tracing, and what an outbox does to it
+
+```sh
+make start-traced                       # adds Jaeger; open http://localhost:16686
+make place-retrying && make trace ARGS=--longest
+```
+
+Jaeger takes OTLP directly, so there is no collector: in production that is where
+sampling, batching and redaction belong, but here it would be a hop that demonstrates
+nothing. The three services get there differently, which is the interesting part —
+the Java agent instruments its RabbitMQ client without being asked, the Go and .NET
+sides do it by hand.
+
+**The outbox breaks the usual assumption.** Normally a publish happens inside the
+request that caused it, so the trace context is simply in scope. Here the request has
+long returned by the time the dispatcher publishes, so the context cannot be held in
+memory: it is written into the outbox row alongside the event and read back at publish
+time. Without that, every order would be two unrelated traces — one for the HTTP
+request, one starting at the broker.
+
+One `make place-retrying`, printed by `make trace ARGS=--longest`:
+
+```
+trace 732637b22c5a0560  18 spans
+  producer     POST /orders                       +       0ms      3.4ms
+    producer     publish order.placed             +     113ms      0.0ms
+      notify     consume order.placed             +     193ms      0.5ms
+      accounting accounting process               +     694ms     17.4ms
+        accounting <default> publish              +     705ms      3.8ms
+          accounting accounting process           +    5716ms      7.1ms
+            accounting <default> publish          +    5718ms      0.6ms
+              accounting accounting process       +   35725ms      5.5ms
+                accounting INSERT accounting_entry +  35727ms      0.5ms
+                accounting basic.ack              +   35729ms      0.2ms
+```
+
+Four things are legible there that no log makes obvious:
+
+* **The retry ladder is the gaps.** `+5716ms` and `+35725ms` are the 5s and 30s TTLs,
+  visible as time in which nothing happened rather than as a pair of log lines an hour
+  apart in a file.
+* **The outbox's latency has a number.** 113ms from accepting the order to publishing
+  it is the dispatcher's poll interval, and it is the price of never publishing from
+  the request path.
+* **`Channel.waitForConfirmsOrDie` before each `basic.ack`** is the "confirm the copy
+  before acknowledging the original" rule, showing up as a span rather than as a claim
+  in this file.
+* **Giving up looks different.** A poison order's trace is five spans ending in
+  `basic.reject`, with no ladder at all.
+
+Two configuration traps, both silent:
+
+* The .NET exporter defaults to **gRPC**. Pointed at an OTLP/HTTP endpoint it exports
+  nothing and says nothing, so `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` is not
+  optional. The symptom is a service simply missing from the trace.
+* A propagator that is never set defaults to **none** in the Go SDK, and then the
+  context is injected nowhere. Everything still works, every service reports spans, and
+  every consumer starts its own trace.
+
 ## A partition, where nothing stops
 
 Stopping a node is agreed on by everyone: the others see it go and carry on. A
@@ -822,6 +910,9 @@ production.
 | reading one side of a partition | each side reports the others as *down* and no partition at all, so it is indistinguishable from an outage until the sides meet again | both sides are checked, and the tick timeout is accounted for |
 | assuming autoheal only restarts the minority | it picks one winning node and restarts every other node, including ones that never lost quorum | documented, with `pause_minority` named as the alternative |
 | `iptables -s` on the OUTPUT chain | source there is the local node, so a rule pair written symmetrically silently leaves outbound traffic flowing | `-s` on INPUT, `-d` on OUTPUT |
+| publishing from an outbox and expecting one trace | the request that caused the publish returned long before it, so there is no context in scope to continue | the traceparent travels in the outbox row |
+| the .NET OTLP exporter against an HTTP endpoint | it defaults to gRPC, exports nothing and reports nothing; the service is just absent from every trace | `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` |
+| leaving the Go propagator unset | it defaults to none, so context is injected nowhere and each consumer starts its own trace while everything still appears to work | the propagator is set explicitly |
 | classic mirrored queues | removed in RabbitMQ 4 | quorum queues |
 | sharing a channel between threads | channels are not thread safe | one channel per consumer |
 | a bare trailing slash in the AMQP URL | the path is the vhost, so `.../` is the *empty* vhost; the Java client refuses to connect while Go and .NET quietly default to `/` | the vhost is spelled out as `/%2F` |
@@ -829,13 +920,11 @@ production.
 
 ## What is deliberately not here
 
-* **A disk alarm.** The memory one is forced with a watermark of 0; the disk
-  equivalent (`set_disk_free_limit`) blocks publishers the same way and is worth
-  running once to see that the symptom is identical.
-* **Tracing.** The Kotlin consumer carries the OpenTelemetry Java agent (which
-  instruments the AMQP client on its own) but the exporters are off, and the other
-  two services are not instrumented. Wiring a collector and a trace backend, and
-  propagating `traceparent` through AMQP headers, is a project of its own.
+* **A collector.** Traces go straight to Jaeger. Sampling, batching, redaction and
+  fanning out to more than one backend are what a collector is for, and none of them
+  would show anything the overlay does not.
+* **Metrics and logs.** Only traces are exported. The broker's Prometheus endpoint is
+  enabled and unscraped, which is the obvious next thing.
 
 ## Verified behaviour
 
@@ -869,6 +958,8 @@ Each of these was run against the stack, not just reasoned about:
 | stream prefetch | a consumer without one is refused: `PRECONDITION_FAILED - consumer prefetch count is not set for stream queue` |
 | partition | cluster split with every node running: the minority served nobody and its publishes hung, the majority carried on, all clients moved themselves to it, and 60 of 60 orders reconciled with 54 stranded at the peak |
 | autoheal | winner `rabbit@rabbitmq2`, losers `[rabbit@rabbitmq, rabbit@rabbitmq3]` — including a node from the majority side — and a full cluster again 115s later |
+| disk alarm | identical to the memory alarm: publishers blocked, 20 messages drained to zero while it was up, and only `reason="low on disk"` to tell them apart |
+| tracing | one order is one trace across Go, Kotlin and C#; a retrying order is 18 spans whose gaps are exactly the 5s and 30s rungs; a poison order is 5 spans ending in `basic.reject` |
 | Java consumer recovery | the same fault aimed at accounting's own node: 20 unacknowledged at the outage, queue back to zero afterwards, 35 orders recorded, and the requeued deliveries visible as `already recorded` skips |
 | Go publisher confirms | the publisher's node killed under sustained load: 11,520 orders through the outage, 0 unpublished afterwards and no order missing its accounting entry |
 
@@ -885,7 +976,7 @@ src/accounting/     Kotlin: retry ladder, idempotency, Postgres
 src/notify/         C#: prefetch, manual ack, routing key driven behaviour
 src/rabbitmq/       broker image with the Prometheus plugin enabled
 src/postgres/       schema for orders, outbox, and consumer bookkeeping
-test/               no-loss, node loss, partition, prefetch, priority, replay, stream
+test/               no-loss, node loss, partition, prefetch, priority, replay, stream, traces
 compose.scale.yaml      replicas of each consumer
 compose.straggler.yaml  one deliberately slow consumer, for the prefetch test
 compose.cluster.yaml    three broker nodes, and the clients pointed at all of them

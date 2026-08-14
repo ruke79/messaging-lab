@@ -17,6 +17,11 @@ using var loggerFactory = LoggerFactory.Create(builder => builder.AddSimpleConso
 }));
 var logger = loggerFactory.CreateLogger(ConsumerName);
 
+// Tracing, when the environment asks for it. Nothing here is conditional afterwards:
+// an ActivitySource with no listener is a no-op, so the code below reads the same
+// whether or not the tracing overlay is in use.
+var tracing = Telemetry.Start(ConsumerName);
+
 var amqpUrl = Environment.GetEnvironmentVariable("RABBITMQ_URL")
     ?? throw new InvalidOperationException("RABBITMQ_URL is not set.");
 var prefetch = ushort.TryParse(Environment.GetEnvironmentVariable("PREFETCH_COUNT"), out var configured)
@@ -91,6 +96,7 @@ while (!stopping.IsCancellationRequested)
 }
 
 Log.ShuttingDown(logger);
+tracing?.Dispose();
 
 // Consumes until the connection or the channel goes away, then returns so the caller
 // can start again from a clean one.
@@ -147,6 +153,11 @@ async Task RunGenerationAsync()
 async Task HandleAsync(IChannel channel, BasicDeliverEventArgs delivered)
 {
     var messageId = delivered.BasicProperties.MessageId ?? delivered.DeliveryTag.ToString();
+
+    // The producer wrote the trace context into the headers, which is the only part of
+    // a message the broker carries for free. Without this the consumer starts a trace
+    // of its own and the order looks like two unrelated events.
+    using var activity = Telemetry.StartConsume(delivered, messageId);
 
     Order? order;
     try

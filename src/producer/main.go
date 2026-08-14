@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 	_ "github.com/lib/pq"
 	amqp "github.com/rabbitmq/amqp091-go"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
 var logger = slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -39,6 +40,16 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	shutdownTracing := StartTracing(ctx, logger)
+	defer func() {
+		// Spans are batched, so without this the last few never leave the process.
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := shutdownTracing(shutdown); err != nil {
+			logger.Warn("tracing did not shut down cleanly", slog.Any("error", err))
+		}
+	}()
 
 	db, err := openDB(ctx, mustEnv("DB_URL"))
 	if err != nil {
@@ -100,7 +111,12 @@ func main() {
 		w.WriteHeader(http.StatusOK)
 	})
 
-	server := &http.Server{Addr: ":" + envOr("PRODUCER_PORT", "8080"), Handler: mux}
+	// The root span of everything that follows, including a publish that happens after
+	// this request has returned.
+	server := &http.Server{
+		Addr:    ":" + envOr("PRODUCER_PORT", "8080"),
+		Handler: otelhttp.NewHandler(mux, "producer"),
+	}
 	go func() {
 		logger.Info("listening", slog.String("addr", server.Addr))
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

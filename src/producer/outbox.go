@@ -22,6 +22,9 @@ type OutboxRow struct {
 	RoutingKey string
 	Payload    []byte
 	Priority   uint8
+	// Carried so the publish can rejoin the trace of the request that recorded it.
+	Traceparent string
+	Tracestate  string
 }
 
 // RecordOrder writes the order and the event that announces it in one
@@ -30,6 +33,7 @@ type OutboxRow struct {
 // broker. Committing both together means the event is durable the moment the
 // order is, and publishing becomes a separate, retryable step.
 func RecordOrder(ctx context.Context, db *sql.DB, order Order, messageID, routingKey string, priority uint8) error {
+	traceparent, tracestate := TraceparentOf(ctx)
 	payload, err := json.Marshal(order)
 	if err != nil {
 		return fmt.Errorf("marshal order: %w", err)
@@ -49,8 +53,9 @@ func RecordOrder(ctx context.Context, db *sql.DB, order Order, messageID, routin
 	}
 
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO outbox (message_id, routing_key, payload, priority) VALUES ($1, $2, $3, $4)`,
-		messageID, routingKey, payload, priority); err != nil {
+		`INSERT INTO outbox (message_id, routing_key, payload, priority, traceparent, tracestate)
+		 VALUES ($1, $2, $3, $4, NULLIF($5, ''), NULLIF($6, ''))`,
+		messageID, routingKey, payload, priority, traceparent, tracestate); err != nil {
 		return fmt.Errorf("insert outbox: %w", err)
 	}
 
@@ -61,7 +66,8 @@ func RecordOrder(ctx context.Context, db *sql.DB, order Order, messageID, routin
 // dispatcher run without two of them claiming the same row.
 func ClaimUnpublished(ctx context.Context, tx *sql.Tx, limit int) ([]OutboxRow, error) {
 	rows, err := tx.QueryContext(ctx,
-		`SELECT message_id, routing_key, payload, priority FROM outbox
+		`SELECT message_id, routing_key, payload, priority,
+		        COALESCE(traceparent, ''), COALESCE(tracestate, '') FROM outbox
 		 WHERE published_at IS NULL
 		 ORDER BY created_at
 		 LIMIT $1
@@ -74,7 +80,8 @@ func ClaimUnpublished(ctx context.Context, tx *sql.Tx, limit int) ([]OutboxRow, 
 	var claimed []OutboxRow
 	for rows.Next() {
 		var row OutboxRow
-		if err := rows.Scan(&row.MessageID, &row.RoutingKey, &row.Payload, &row.Priority); err != nil {
+		if err := rows.Scan(&row.MessageID, &row.RoutingKey, &row.Payload, &row.Priority,
+			&row.Traceparent, &row.Tracestate); err != nil {
 			return nil, fmt.Errorf("scan outbox: %w", err)
 		}
 		claimed = append(claimed, row)

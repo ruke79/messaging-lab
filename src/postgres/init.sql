@@ -17,6 +17,11 @@ CREATE TABLE outbox (
     routing_key  TEXT        NOT NULL,
     payload      JSONB       NOT NULL,
     priority     SMALLINT    NOT NULL DEFAULT 0,
+    -- The trace context of the request that accepted the order. An outbox publishes
+    -- long after that request has returned, so the context cannot be held in memory:
+    -- it travels in the row, and the publish rejoins the trace by reading it back.
+    traceparent  TEXT,
+    tracestate   TEXT,
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     published_at TIMESTAMPTZ
 );

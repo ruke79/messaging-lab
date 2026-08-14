@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Tracing: one POST /orders becomes one trace, across three languages and a broker.
+#
+#   docker compose -f compose.yaml -f compose.tracing.yaml up -d
+#   make place-retrying          # then look at the trace
+#   open http://localhost:16686
+#
+# Jaeger takes OTLP directly, so there is no collector here. In production there
+# usually is one -- it is where sampling, batching, redaction and fan-out to more than
+# one backend belong -- but it would add a hop without adding anything to demonstrate.
+#
+# What is worth looking at once it is running is not the happy path. It is
+# make place-retrying, where the ladder's 5s and 30s waits are visible as gaps between
+# spans, and make place-poison, where the trace ends in the dead letter queue.
+
+services:
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    container_name: jaeger
+    restart: unless-stopped
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+    ports:
+      - "${JAEGER_UI_PORT:-16686}:16686"
+    deploy:
+      resources:
+        limits:
+          memory: 400M
+    logging: &logging
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  producer:
+    environment:
+      - OTEL_SERVICE_NAME=producer
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318
+      - OTEL_TRACES_EXPORTER=otlp
+    depends_on:
+      jaeger:
+        condition: service_started
+
+  # The Java agent is already in the image; it was built with the exporters off. It
+  # instruments the RabbitMQ client itself, so turning them on is all that is needed
+  # for consumer spans and for the context in the headers to be picked up.
+  accounting:
+    environment:
+      - OTEL_SERVICE_NAME=accounting
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318
+      - OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+      - OTEL_TRACES_EXPORTER=otlp
+      - OTEL_METRICS_EXPORTER=none
+      - OTEL_LOGS_EXPORTER=none
+    depends_on:
+      jaeger:
+        condition: service_started
+
+  notify:
+    environment:
+      - OTEL_SERVICE_NAME=notify
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318
+      # Without this the .NET exporter defaults to gRPC and talks to the HTTP port,
+      # which fails silently: no spans, no error, nothing in the log.
+      - OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+      - OTEL_TRACES_EXPORTER=otlp
+    depends_on:
+      jaeger:
+        condition: service_started

@@ -7,5 +7,7 @@
         <PackageVersion Include="Microsoft.Extensions.Hosting" Version="10.0.8" />
         <PackageVersion Include="Microsoft.Extensions.Logging" Version="10.0.8" />
         <PackageVersion Include="RabbitMQ.Client" Version="7.1.2" />
+        <PackageVersion Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" Version="1.17.0" />
+        <PackageVersion Include="OpenTelemetry.Extensions.Hosting" Version="1.17.0" />
     </ItemGroup>
 </Project>

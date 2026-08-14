@@ -9,6 +9,7 @@ import (
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type Dispatcher struct {
@@ -70,13 +71,26 @@ func (d *Dispatcher) dispatchBatch(ctx context.Context) error {
 	confirms := make([]*amqp.DeferredConfirmation, 0, len(claimed))
 	published := make([]string, 0, len(claimed))
 	for _, row := range claimed {
-		confirm, err := channel.PublishWithDeferredConfirmWithContext(ctx,
+		// The span belongs to the trace of the POST that recorded this order, not to
+		// whatever batch happens to be publishing it: the context is rebuilt from the
+		// row rather than inherited from the dispatcher's loop.
+		publishCtx, span := Tracer.Start(
+			ContextFromTraceparent(ctx, row.Traceparent, row.Tracestate),
+			"publish "+row.RoutingKey,
+			trace.WithSpanKind(SpanKindProducer),
+			trace.WithAttributes(PublishAttributes(d.Exchange, row.RoutingKey, row.MessageID)...),
+		)
+
+		confirm, err := channel.PublishWithDeferredConfirmWithContext(publishCtx,
 			d.Exchange, row.RoutingKey,
 			true,  // mandatory: tell us when nothing is bound for this key
 			false, // immediate is unsupported by modern brokers
 			amqp.Publishing{
 				MessageId:   row.MessageID,
 				ContentType: "application/json",
+				// The headers are the only part of a message a broker carries for free,
+				// so this is where the trace crosses it. Both consumers read it back.
+				Headers: InjectTrace(publishCtx, nil),
 				// Persistent alone does not make a message safe: it has to land in a
 				// durable queue, and the publish has to be confirmed. All three here.
 				DeliveryMode: amqp.Persistent,
@@ -87,6 +101,7 @@ func (d *Dispatcher) dispatchBatch(ctx context.Context) error {
 				Timestamp: time.Now(),
 				Body:      row.Payload,
 			})
+		span.End()
 		if err != nil {
 			return fmt.Errorf("publish %s: %w", row.MessageID, err)
 		}
