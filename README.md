@@ -9,7 +9,7 @@ RabbitMQ가 Kafka와 무엇을 다르게 하는지 배우려고 만든 주문 �
 여러 서비스가 그에 반응합니다 — 그래서 흥미로운 차이는 전부 비즈니스 로직이 아니라
 메시징 쪽에 있습니다.
 
-```
+```text
    POST /orders
         │
         ▼
@@ -347,7 +347,7 @@ quorum 큐의 리더는 기본적으로 declare 하는 클라이언트가 접속
 **두 번째** 노드를 멈추는 지점부터 흥미로워집니다. 셋 중 둘이 내려가면 quorum 이 없고,
 그 실패 양상은 nack 을 기대하는 머릿속 모형과 다릅니다.
 
-```
+```text
 level=ERROR msg="outbox dispatch failed, will retry"
   error="waiting for confirm of dfb5b4b2…: context deadline exceeded"
 ```
@@ -407,7 +407,7 @@ RabbitMQ는 더 많은 일을 받지 않는 방식으로 자신을 보호하고,
 를 듣지 않는다면 클라이언트 입장에서 메모리 알람과 깨진 quorum 은 구별할 수 없습니다.
 그래서 프로듀서는 이제 이렇게 듣습니다.
 
-```
+```text
 level=WARN msg="the broker blocked this connection, publishes will not be
   confirmed until it clears" reason="low on memory"
 ```
@@ -505,7 +505,7 @@ declare 할 때 고정되므로, 클러스터가 형성을 마치기 전에 decl
 가정이 아니었습니다. `make start-cluster` 가 정확히 그것을, 그보다 더한 것을 만들어
 냈습니다.
 
-```
+```text
 rabbitmq  sees: rabbit@rabbitmq
 rabbitmq2 sees: rabbit@rabbitmq2, rabbit@rabbitmq3
 rabbitmq3 sees: rabbit@rabbitmq2, rabbit@rabbitmq3
@@ -560,7 +560,7 @@ Java 컨슈머와 Go 퍼블리셔는 같은 장애에서 스스로 복구했는�
 
 클라이언트 자신의 연결 이벤트를 계측하자 사슬의 이름이 드러났습니다.
 
-```
+```text
 warn: The connection closed: 320 CONNECTION_FORCED - broker forced connection closure
 fail: Delivery 11 threw ...: AlreadyClosedException: Already closed ...
         at RabbitMQ.Client.Impl.RecoveryAwareChannel.BasicAckAsync
@@ -608,7 +608,7 @@ ack 되고, 진짜로 낡은 태그만 폐기됩니다. .NET 클라이언트는 
 *다른* 두 노드를 멈춘 것이어서 클라이언트가 연결을 잃지조차 않았고, 아무것도 증명하지
 못했습니다.
 
-```
+```text
 connection lost: CONNECTION_FORCED - broker forced connection closure
 recovering the connection
 connection recovered; anything in flight will be redelivered
@@ -658,7 +658,7 @@ make disk-alarm-off
 20건이 0까지 빠졌습니다 — 프로듀서가 이제 듣는 통지 말고는 클라이언트에게 오는 것이 똑같이
 없습니다. 다른 것은 이유뿐입니다.
 
-```
+```text
 level=WARN msg="the broker blocked this connection, publishes will not be
   confirmed until it clears" reason="low on disk"
 ```
@@ -686,7 +686,7 @@ Jaeger 는 OTLP 를 직접 받으므로 컬렉터가 없습니다. 프로덕션�
 
 `make place-retrying` 한 번을 `make trace ARGS=--longest` 로 출력한 것입니다.
 
-```
+```text
 trace 732637b22c5a0560  18 spans
   producer     POST /orders                       +       0ms      3.4ms
     producer     publish order.placed             +     113ms      0.0ms
@@ -769,7 +769,7 @@ make heal
 
 링크를 고치는 순간이 그것이 움직이는 지점이고, 로그는 그에 대해 노골적입니다.
 
-```
+```text
 * Winner:     rabbit@rabbitmq2
 * Losers:     [rabbit@rabbitmq,rabbit@rabbitmq3]
 Autoheal: we were selected to restart; winner is rabbit@rabbitmq2
@@ -807,7 +807,7 @@ make compare-stream             # 전체 대비를 끝에서 끝까지
 `make compare-stream` 은 주문을 넣고, `accounting` 이 자기 큐를 비우기를 기다린 다음,
 양쪽을 보여 줍니다.
 
-```
+```text
 accounting queue 0    <- consuming emptied it
 orders.stream    20   <- consuming did not touch it
 ```
@@ -944,7 +944,7 @@ orders.stream    20   <- consuming did not touch it
 
 ## 구성
 
-```
+```text
 src/producer/       Go: HTTP API, outbox, 토폴로지, confirm 하는 dispatcher
 src/accounting/     Kotlin: 재시도 사다리, 멱등성, Postgres
 src/notify/         C#: prefetch, 수동 ack, 라우팅 키에 따라 갈리는 동작
