@@ -280,3 +280,20 @@ replay-dead:
 consumers:
 	@echo "one active consumer per queue means x-single-active-consumer is on:"
 	@$(RABBIT) rabbitmqctl list_consumers queue_name active 2>/dev/null | grep -v '^Listing'
+
+# --- documentation ----------------------------------------------------------
+
+# Only tracked files. The installed dependencies are not ours to lint, and
+# .gitignore already knows which those are.
+ALL_DOCS = $(shell git ls-files '*.md')
+
+# Pinned, so a run here matches what the demo branches check with and does not
+# drift under us. npx caches it after the first run.
+MARKDOWNLINT = npx --yes -p markdownlint-cli@0.49.1 markdownlint
+
+.PHONY: markdownlint
+markdownlint:
+	@for f in $(ALL_DOCS); do \
+		echo $$f; \
+		$(MARKDOWNLINT) -c .markdownlint.yaml $$f || exit 1; \
+	done
