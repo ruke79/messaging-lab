@@ -36,8 +36,8 @@ services:
     # !override, not a plain list: extends appends sequences, so without it these
     # nodes would also try to publish node 1's ports.
     ports: !override
-      - "${RABBITMQ_PORT2}:5672"
-      - "${RABBITMQ_MANAGEMENT_PORT2}:15672"
+      - "${DOCKER_BIND_IP:-127.0.0.1}:${RABBITMQ_PORT2}:5672"
+      - "${DOCKER_BIND_IP:-127.0.0.1}:${RABBITMQ_MANAGEMENT_PORT2}:15672"
 
   rabbitmq3:
     extends:
@@ -52,8 +52,8 @@ services:
     volumes:
       - ./src/rabbitmq/cluster.conf:/etc/rabbitmq/conf.d/20-cluster.conf:ro
     ports: !override
-      - "${RABBITMQ_PORT3}:5672"
-      - "${RABBITMQ_MANAGEMENT_PORT3}:15672"
+      - "${DOCKER_BIND_IP:-127.0.0.1}:${RABBITMQ_PORT3}:5672"
+      - "${DOCKER_BIND_IP:-127.0.0.1}:${RABBITMQ_MANAGEMENT_PORT3}:15672"
 
   # The producer waits for all three nodes, unlike the consumers, because it owns
   # the topology and a quorum queue's membership is fixed when it is declared.
