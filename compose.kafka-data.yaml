@@ -1,0 +1,33 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# Broker data layer: gives the broker a named volume for its log directory so that
+# recreating the container does not destroy every topic and every record.
+#
+# The demo's kafka service keeps its log directory inside the container. That is fine
+# for a demo that is started and stopped, but any `up --force-recreate` -- including one
+# aimed at a different service, since compose recreates dependencies too -- wipes the
+# broker clean. Topics that another service provisioned at ITS startup do not come back
+# until that service restarts, so the pipeline stays broken in a way that looks like a
+# Kafka problem rather than a lifecycle one.
+#
+# With this layer the data survives a recreate. `down --volumes` still discards it,
+# which is what you want when a scenario should start from nothing.
+#
+# Covers the single broker of compose.full.yaml. The three-broker cluster overlay
+# defines kafka-2 and kafka-3 of its own, so it needs its own volumes; naming them here
+# would make this layer unusable without that overlay.
+#
+# Usage, before compose.extras.yaml:
+#   docker compose -f compose.yaml -f compose.full.yaml \
+#     -f compose.kafka-data.yaml -f compose.extras.yaml up -d
+#
+# See src/kafka/README.en.md.
+
+services:
+  kafka:
+    volumes:
+      - kafka-data:/tmp/kafka-logs
+
+volumes:
+  kafka-data:

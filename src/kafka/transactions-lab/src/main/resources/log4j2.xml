@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+Copyright The OpenTelemetry Authors
+SPDX-License-Identifier: Apache-2.0
+-->
+<Configuration status="WARN">
+  <Appenders>
+    <Console name="Console" target="SYSTEM_OUT">
+      <PatternLayout pattern="%d{HH:mm:ss.SSS} %-5level %logger{1} - %msg%n"/>
+    </Console>
+  </Appenders>
+  <Loggers>
+    <Logger name="txlab" level="info"/>
+    <!-- Unlike the consumer lab, group membership is not the exercise here. Each
+         scenario prints its own verdict, and the client's INFO chatter about partition
+         assignment and offset resets buries it. WARN still shows what matters on this
+         lab's subject: fencing and transaction-state problems are reported there. -->
+    <Logger name="org.apache.kafka" level="warn"/>
+    <Root level="warn">
+      <AppenderRef ref="Console"/>
+    </Root>
+  </Loggers>
+</Configuration>

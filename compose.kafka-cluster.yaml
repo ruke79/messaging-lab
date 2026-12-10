@@ -1,0 +1,178 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# Replicated Kafka layer: replaces the single broker with a three node KRaft
+# cluster spread over three racks, so the orders topic can run with
+# replication.factor=3 and min.insync.replicas=2.
+#
+# This costs roughly 2 GB of memory on top of the full demo, so it is opt-in.
+#
+# Usage:
+#   docker compose -f compose.yaml -f compose.full.yaml -f compose.kafka-cluster.yaml up
+#
+# See src/kafka/README.en.md for what each setting buys.
+
+services:
+  kafka:
+    # The same readiness check compose.full.yaml uses, repeated per broker because
+    # each has to answer for itself: three healthy brokers is what makes a topic
+    # asking for three replicas creatable, and a port check cannot say that. Measured
+    # on an idle machine: all three ports open at 8s, RF=3 creation possible at 11s.
+    # With this check, healthy and creatable coincide.
+    healthcheck:
+      test: KAFKA_OPTS= /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list
+      start_period: 90s
+      start_interval: 3s
+      interval: 30s
+      timeout: 20s
+      retries: 5
+    environment:
+      - KAFKA_NODE_ID=1
+      - KAFKA_BROKER_RACK=zone-a
+      - KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092
+      - KAFKA_LISTENERS=PLAINTEXT://kafka:9092,CONTROLLER://kafka:9093
+      - KAFKA_CONTROLLER_QUORUM_VOTERS=1@kafka:9093,2@kafka-2:9093,3@kafka-3:9093
+      - KAFKA_DEFAULT_REPLICATION_FACTOR=3
+      - KAFKA_MIN_INSYNC_REPLICAS=2
+      - KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=3
+      - KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=3
+      - KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=2
+
+  kafka-2:
+    image: ${IMAGE_NAME}:${DEMO_VERSION}-kafka
+    container_name: kafka-2
+    build:
+      context: ./
+      dockerfile: ${KAFKA_DOCKERFILE}
+      cache_from:
+        - ${IMAGE_NAME}:${IMAGE_VERSION}-kafka
+      args:
+        OTEL_JAVA_AGENT_VERSION: ${OTEL_JAVA_AGENT_VERSION}
+    deploy:
+      resources:
+        limits:
+          # 1024M for the same reason as compose.full.yaml's broker: 620M cannot hold
+          # a 400M heap plus the OTel agent, and the cgroup OOM killer takes the
+          # process without setting OOMKilled.
+          memory: 1024M
+    restart: unless-stopped
+    environment:
+      - KAFKA_NODE_ID=2
+      - KAFKA_BROKER_RACK=zone-b
+      - KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://kafka-2:9092
+      - KAFKA_LISTENERS=PLAINTEXT://kafka-2:9092,CONTROLLER://kafka-2:9093
+      - KAFKA_CONTROLLER_QUORUM_VOTERS=1@kafka:9093,2@kafka-2:9093,3@kafka-3:9093
+      - KAFKA_DEFAULT_REPLICATION_FACTOR=3
+      - KAFKA_MIN_INSYNC_REPLICAS=2
+      - KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=3
+      - KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=3
+      - KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=2
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://${OTEL_COLLECTOR_HOST}:${OTEL_COLLECTOR_PORT_HTTP}
+      - OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE
+      - OTEL_RESOURCE_ATTRIBUTES=${OTEL_RESOURCE_ATTRIBUTES},service.criticality=low
+      - OTEL_SERVICE_NAME=kafka-2
+      - OTEL_EXPERIMENTAL_SDK_TELEMETRY_VERSION=latest
+      - KAFKA_HEAP_OPTS=-Xmx400m -Xms400m
+      # Workaround on OSX for https://bugs.openjdk.org/browse/JDK-8345296
+      - _JAVA_OPTIONS
+    # The same readiness check compose.full.yaml uses, repeated per broker because
+    # each has to answer for itself: three healthy brokers is what makes a topic
+    # asking for three replicas creatable, and a port check cannot say that. Measured
+    # on an idle machine: all three ports open at 8s, RF=3 creation possible at 11s.
+    # With this check, healthy and creatable coincide.
+    healthcheck:
+      test: KAFKA_OPTS= /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-2:9092 --list
+      start_period: 90s
+      start_interval: 3s
+      interval: 30s
+      timeout: 20s
+      retries: 5
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  kafka-3:
+    image: ${IMAGE_NAME}:${DEMO_VERSION}-kafka
+    container_name: kafka-3
+    build:
+      context: ./
+      dockerfile: ${KAFKA_DOCKERFILE}
+      cache_from:
+        - ${IMAGE_NAME}:${IMAGE_VERSION}-kafka
+      args:
+        OTEL_JAVA_AGENT_VERSION: ${OTEL_JAVA_AGENT_VERSION}
+    deploy:
+      resources:
+        limits:
+          # 1024M for the same reason as compose.full.yaml's broker: 620M cannot hold
+          # a 400M heap plus the OTel agent, and the cgroup OOM killer takes the
+          # process without setting OOMKilled.
+          memory: 1024M
+    restart: unless-stopped
+    environment:
+      - KAFKA_NODE_ID=3
+      - KAFKA_BROKER_RACK=zone-c
+      - KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://kafka-3:9092
+      - KAFKA_LISTENERS=PLAINTEXT://kafka-3:9092,CONTROLLER://kafka-3:9093
+      - KAFKA_CONTROLLER_QUORUM_VOTERS=1@kafka:9093,2@kafka-2:9093,3@kafka-3:9093
+      - KAFKA_DEFAULT_REPLICATION_FACTOR=3
+      - KAFKA_MIN_INSYNC_REPLICAS=2
+      - KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=3
+      - KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=3
+      - KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=2
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://${OTEL_COLLECTOR_HOST}:${OTEL_COLLECTOR_PORT_HTTP}
+      - OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE
+      - OTEL_RESOURCE_ATTRIBUTES=${OTEL_RESOURCE_ATTRIBUTES},service.criticality=low
+      - OTEL_SERVICE_NAME=kafka-3
+      - OTEL_EXPERIMENTAL_SDK_TELEMETRY_VERSION=latest
+      - KAFKA_HEAP_OPTS=-Xmx400m -Xms400m
+      # Workaround on OSX for https://bugs.openjdk.org/browse/JDK-8345296
+      - _JAVA_OPTIONS
+    # The same readiness check compose.full.yaml uses, repeated per broker because
+    # each has to answer for itself: three healthy brokers is what makes a topic
+    # asking for three replicas creatable, and a port check cannot say that. Measured
+    # on an idle machine: all three ports open at 8s, RF=3 creation possible at 11s.
+    # With this check, healthy and creatable coincide.
+    healthcheck:
+      test: KAFKA_OPTS= /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-3:9092 --list
+      start_period: 90s
+      start_interval: 3s
+      interval: 30s
+      timeout: 20s
+      retries: 5
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  checkout:
+    environment:
+      - KAFKA_ADDR=kafka:9092,kafka-2:9092,kafka-3:9092
+      - KAFKA_TOPIC_REPLICATION_FACTOR=3
+      - KAFKA_TOPIC_MIN_INSYNC_REPLICAS=2
+    depends_on:
+      kafka-2:
+        condition: service_healthy
+      kafka-3:
+        condition: service_healthy
+
+  accounting:
+    environment:
+      - KAFKA_ADDR=kafka:9092,kafka-2:9092,kafka-3:9092
+    depends_on:
+      kafka-2:
+        condition: service_healthy
+      kafka-3:
+        condition: service_healthy
+
+  fraud-detection:
+    environment:
+      - KAFKA_ADDR=kafka:9092,kafka-2:9092,kafka-3:9092
+    depends_on:
+      kafka-2:
+        condition: service_healthy
+      kafka-3:
+        condition: service_healthy

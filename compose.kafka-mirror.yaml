@@ -1,0 +1,87 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# A second Kafka cluster and MirrorMaker 2 copying the orders topic into it, which
+# is the active-standby shape of Chapter 10: everything is produced and consumed in
+# the primary cluster, and the standby exists to be failed over to.
+#
+# Usage:
+#   docker compose -f compose.yaml -f compose.full.yaml -f compose.kafka-mirror.yaml up -d
+#   ./src/kafka/kafka-mirror.sh status
+#   ./src/kafka/kafka-mirror.sh verify
+#
+# The standby is a single broker on its own network alias, not a member of the primary
+# cluster. That distinction is the whole point: a stretch cluster shares a controller
+# quorum across sites and is not what mirroring is for.
+#
+# Topics arrive on the standby renamed. MirrorMaker prefixes them with the source
+# cluster alias, so `orders` in primary becomes `primary.orders` in standby. That is
+# not cosmetic: without it, mirroring in both directions would copy records back and
+# forth for ever.
+
+services:
+  kafka-dr:
+    image: ${IMAGE_NAME}:${DEMO_VERSION}-kafka
+    container_name: kafka-dr
+    build:
+      context: ./
+      dockerfile: ./src/kafka/Dockerfile
+      cache_from:
+        - ${IMAGE_NAME}:${DEMO_VERSION}-kafka
+      args:
+        OTEL_JAVA_AGENT_VERSION: ${OTEL_JAVA_AGENT_VERSION}
+    deploy:
+      resources:
+        limits:
+          memory: 700M
+    restart: unless-stopped
+    environment:
+      - KAFKA_NODE_ID=1
+      - KAFKA_BROKER_RACK=zone-dr
+      - KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://kafka-dr:9092
+      - KAFKA_LISTENERS=PLAINTEXT://kafka-dr:9092,CONTROLLER://kafka-dr:9093
+      - KAFKA_CONTROLLER_QUORUM_VOTERS=1@kafka-dr:9093
+      # Its own cluster id, because it is its own cluster. Reusing the primary's would
+      # make two clusters that each believe the other's metadata is theirs.
+      - CLUSTER_ID=Wt1Ck2LqTyGx0-DrNkGfFQ
+      - KAFKA_HEAP_OPTS=-Xmx400M -Xms400M
+      # MirrorMaker creates the mirrored topics itself, so auto creation stays off here
+      # exactly as it is on the primary.
+      - KAFKA_AUTO_CREATE_TOPICS_ENABLE=false
+    healthcheck:
+      test: nc -z kafka-dr 9092
+      start_period: 10s
+      interval: 5s
+      timeout: 10s
+      retries: 20
+    logging: &logging
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  kafka-mirror:
+    image: ${IMAGE_NAME}:${DEMO_VERSION}-kafka
+    container_name: kafka-mirror
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 600M
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-dr:
+        condition: service_healthy
+    volumes:
+      - ./src/kafka/mirror-maker.properties:/tmp/mirror-maker.properties:ro
+    environment:
+      - KAFKA_HEAP_OPTS=-Xmx320M -Xms320M
+      # MirrorMaker runs as a Kafka Connect worker, and the demo's image sets KAFKA_OPTS
+      # to attach the OpenTelemetry agent with a broker-specific JMX target that does
+      # not apply to a Connect process.
+      - KAFKA_OPTS=
+    entrypoint:
+      - /opt/kafka/bin/connect-mirror-maker.sh
+      - /tmp/mirror-maker.properties
+    logging: *logging

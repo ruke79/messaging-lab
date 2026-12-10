@@ -1,0 +1,49 @@
+{
+  "inputs": [
+    {
+      "topic": "products",
+      "timestamp": 0,
+      "key": "OLJCESPC7Z",
+      "value": {"name": "National Park Foundation Explorascope", "category": "telescopes"}
+    },
+    {
+      "topic": "orders.enriched",
+      "timestamp": 1000,
+      "key": "OLJCESPC7Z",
+      "value": {
+        "order_id": "order-1",
+        "quantity": 1,
+        "amount": 601.0,
+        "currency": "USD",
+        "country": "United States",
+        "high_value": true
+      }
+    },
+    {
+      "topic": "orders.enriched",
+      "timestamp": 2000,
+      "key": "OLJCESPC7Z",
+      "value": {
+        "order_id": "order-2",
+        "quantity": 1,
+        "amount": 120.0,
+        "currency": "USD",
+        "country": "United States",
+        "high_value": false
+      }
+    },
+    {
+      "topic": "orders.enriched",
+      "timestamp": 3000,
+      "key": "NOSUCHPROD",
+      "value": {
+        "order_id": "order-3",
+        "quantity": 1,
+        "amount": 9.0,
+        "currency": "USD",
+        "country": "Canada",
+        "high_value": false
+      }
+    }
+  ]
+}

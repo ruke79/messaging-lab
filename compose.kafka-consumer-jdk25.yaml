@@ -1,0 +1,30 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# The consumer lab built on JDK 25 instead of 21, so the same virtual thread run can
+# be measured on both. The difference that matters is pinning: before JDK 24 (JEP 491)
+# a virtual thread that blocks inside a `synchronized` block holds its carrier thread
+# for the duration, and the Kafka producer takes a monitor on the path where its buffer
+# fills. A run that shows no gain on 21 therefore has two possible explanations, and
+# only the second image separates them.
+#
+# Layer it after compose.kafka-consumer.yaml, and remember that an overlay left out of
+# one command is left out of what that command sees:
+#   COMPOSE="docker compose -f compose.yaml -f compose.full.yaml \
+#       -f compose.kafka-consumer.yaml -f compose.kafka-consumer-jdk25.yaml"
+#   $COMPOSE build consumer-lab
+#   CONSUMER_LAB_EXECUTOR=virtual $COMPOSE run --rm consumer-lab run naive-pool
+#
+# The image name differs from the 21 build on purpose. With one tag for both, building
+# this one would overwrite the other and a later run without this overlay would report
+# that it is on 21 while running 25.
+
+services:
+  consumer-lab:
+    image: ${IMAGE_NAME}:${DEMO_VERSION}-consumer-lab-jdk25
+    build:
+      args:
+        BUILDER_IMAGE: docker.io/library/gradle:9.6.1-jdk25@sha256:e8aeffb8197b17151ce24607811f60e91125f0018f7a3b08dc504ba9168a9c4f
+        RUNTIME_IMAGE: eclipse-temurin:25-jre
+      cache_from:
+        - ${IMAGE_NAME}:${DEMO_VERSION}-consumer-lab-jdk25

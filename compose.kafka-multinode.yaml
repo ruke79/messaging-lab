@@ -1,0 +1,122 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# One broker, on this machine, joining a cluster whose other brokers are on other
+# machines. Every node runs this same file; what differs between them is the
+# .env.node file it is given.
+#
+# This is not compose.kafka-cluster.yaml with the hostnames changed. That overlay
+# runs three brokers in one compose project, so the names `kafka`, `kafka-2` and
+# `kafka-3` resolve on the compose network and nothing crosses a wire. Here each
+# broker is its own project on its own host, so three things that were free have
+# to be stated: the address the others reach this broker on, the credentials they
+# authenticate with, and the certificate that proves this broker is that address.
+#
+# Usage, per node, from the repository root:
+#   ./src/kafka/multinode-certs.sh 1:kafka1:10.0.0.11 2:kafka2:10.0.0.12 3:kafka3:10.0.0.13
+#   # copy secrets/kafka-multinode/node<N>/ to node N, then on node N:
+#   ./src/kafka/multinode.sh check                      # before starting anything
+#   docker compose --env-file .env --env-file .env.node \
+#       -f compose.yaml -f compose.full.yaml -f compose.kafka-multinode.yaml \
+#       up -d kafka
+#
+# See src/kafka/MULTI-NODE.md for the order, and for what to check after each step.
+
+services:
+  kafka:
+    # The cluster's data is the reason this node exists, so it does not live in the
+    # container's filesystem the way the single-host demo's does. A recreate there
+    # costs a topic nobody minded losing; here it costs this broker's share of the
+    # cluster, and the others would have to replicate all of it back.
+    volumes:
+      - kafka-multinode-data:/var/lib/kafka/data
+      - ${KAFKA_SSL_DIR:-./secrets/kafka-multinode/node}${KAFKA_NODE_ID}:/etc/kafka/secrets:ro
+    environment:
+      KAFKA_NODE_ID: ${KAFKA_NODE_ID}
+      KAFKA_BROKER_RACK: ${KAFKA_BROKER_RACK}
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_CLUSTER_ID: ${KAFKA_CLUSTER_ID}
+
+      # Listen on every address inside the container -- the container's own
+      # addresses, not the host's -- and advertise the one the others dial. These
+      # two are different things and the second is the one that breaks clusters: a
+      # broker that advertises a name the others cannot resolve joins the quorum
+      # and then hands out metadata nobody can act on.
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://${KAFKA_NODE_HOST}:9092
+      KAFKA_CONTROLLER_QUORUM_VOTERS: ${KAFKA_QUORUM_VOTERS}
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+
+      # SASL for who you are, TLS for who is listening. Both listeners get both:
+      # the client listener because records and passwords cross a real network now,
+      # and the controller listener because an unauthenticated internal listener
+      # makes the broker register as User:ANONYMOUS, which has no CLUSTER_ACTION
+      # once an authorizer exists -- the cluster then fails to form at all, as
+      # CLUSTER_AUTHORIZATION_FAILED on BROKER_REGISTRATION.
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:SASL_SSL,PLAINTEXT:SASL_SSL
+      KAFKA_SASL_ENABLED_MECHANISMS: PLAIN
+      KAFKA_SASL_MECHANISM_INTER_BROKER_PROTOCOL: PLAIN
+      KAFKA_SASL_MECHANISM_CONTROLLER_PROTOCOL: PLAIN
+      KAFKA_AUTHORIZER_CLASS_NAME: org.apache.kafka.metadata.authorizer.StandardAuthorizer
+      KAFKA_SUPER_USERS: User:admin
+      KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: "false"
+
+      KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/secrets/keystore.jks
+      KAFKA_SSL_KEYSTORE_PASSWORD: ${KAFKA_SSL_STORE_PASSWORD}
+      KAFKA_SSL_KEY_PASSWORD: ${KAFKA_SSL_KEY_PASSWORD:-${KAFKA_SSL_STORE_PASSWORD}}
+      KAFKA_SSL_TRUSTSTORE_LOCATION: /etc/kafka/secrets/truststore.jks
+      KAFKA_SSL_TRUSTSTORE_PASSWORD: ${KAFKA_SSL_STORE_PASSWORD}
+      # The brokers authenticate each other with SASL, so they do not also present
+      # client certificates. Leaving this at `required` would mean issuing a
+      # keystore to every client as well, for an identity SASL already establishes.
+      KAFKA_SSL_CLIENT_AUTH: none
+
+      KAFKA_LISTENER_NAME_PLAINTEXT_PLAIN_SASL_JAAS_CONFIG: >-
+        org.apache.kafka.common.security.plain.PlainLoginModule required
+        username="admin" password="${KAFKA_ADMIN_PASSWORD:-admin-secret}"
+        user_admin="${KAFKA_ADMIN_PASSWORD:-admin-secret}"
+        user_checkout="${KAFKA_CHECKOUT_PASSWORD:-checkout-secret}"
+        user_accounting="${KAFKA_ACCOUNTING_PASSWORD:-accounting-secret}"
+        user_frauddetection="${KAFKA_FRAUD_PASSWORD:-fraud-secret}";
+      KAFKA_LISTENER_NAME_CONTROLLER_PLAIN_SASL_JAAS_CONFIG: >-
+        org.apache.kafka.common.security.plain.PlainLoginModule required
+        username="admin" password="${KAFKA_ADMIN_PASSWORD:-admin-secret}"
+        user_admin="${KAFKA_ADMIN_PASSWORD:-admin-secret}";
+
+      # A three-broker cluster is only worth running if the topics use it.
+      KAFKA_DEFAULT_REPLICATION_FACTOR: "3"
+      KAFKA_MIN_INSYNC_REPLICAS: "2"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "3"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "3"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "2"
+      KAFKA_REPLICA_SELECTOR_CLASS: org.apache.kafka.common.replica.RackAwareReplicaSelector
+
+    # KAFKA_BIND_IP, not DOCKER_BIND_IP. The other brokers have to reach these two
+    # ports, so they cannot stay on loopback -- but that is a reason to publish
+    # *these* ports on the node's private address, not a reason to set
+    # DOCKER_BIND_IP=0.0.0.0 and publish Postgres, Valkey, OpenSearch and the
+    # Envoy admin port along with them.
+    ports:
+      - "${KAFKA_BIND_IP}:9092:9092"
+      - "${KAFKA_BIND_IP}:9093:9093"
+
+    # The healthcheck is a Kafka client like any other, so on these listeners it
+    # needs credentials and the CA. Without them it does not fail, it waits out its
+    # timeout -- and a broker that never reports healthy looks like a broker that
+    # failed to start.
+    healthcheck:
+      test: >-
+        printf 'security.protocol=SASL_SSL\nsasl.mechanism=PLAIN\nssl.truststore.location=/etc/kafka/secrets/truststore.jks\nssl.truststore.password=${KAFKA_SSL_STORE_PASSWORD}\nsasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule
+        required username="admin" password="${KAFKA_ADMIN_PASSWORD:-admin-secret}";\n'
+        > /tmp/healthcheck.properties &&
+        KAFKA_OPTS= /opt/kafka/bin/kafka-topics.sh --bootstrap-server ${KAFKA_NODE_HOST}:9092
+        --command-config /tmp/healthcheck.properties --list
+      start_period: 30s
+      interval: 10s
+      timeout: 15s
+      retries: 20
+
+volumes:
+  kafka-multinode-data:

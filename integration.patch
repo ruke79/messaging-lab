@@ -1,0 +1,1817 @@
+diff --git a/.env b/.env
+index 156adcac..521646f2 100644
+--- a/.env
++++ b/.env
+@@ -3,6 +3,19 @@ IMAGE_VERSION=3.0.0
+ IMAGE_NAME=ghcr.io/open-telemetry/demo
+ DEMO_VERSION=latest
+ 
++# Host interface every published port binds to. Docker's default is to bind all
++# of them, which puts Postgres, Valkey, OpenSearch, the Envoy admin port and the
++# ksqlDB REST API on every address the host answers on -- none of them asks for a
++# password. 127.0.0.1 keeps them to this machine, which is where a demo belongs.
++#
++# Container-to-container traffic does not go through these ports, so nothing in
++# the demo cares. What does: reaching the demo from another device, which is one
++# line here -- DOCKER_BIND_IP=0.0.0.0 for any address, or the host's own LAN
++# address to keep it off the others. Do not confuse this with the addresses the
++# services listen on inside their containers (ENVOY_ADDR, KSQL_LISTENERS): those
++# have to stay 0.0.0.0, or the published port in front of them reaches nothing.
++DOCKER_BIND_IP=127.0.0.1
++
+ # Build Args
+ OTEL_JAVA_AGENT_VERSION=2.29.0
+ OPENTELEMETRY_CPP_VERSION=1.27.0
+@@ -37,7 +50,10 @@ OTEL_COLLECTOR_CONFIG_FULL=./src/otel-collector/otelcol-config-full.yml
+ OTEL_COLLECTOR_CONFIG_OBSERVABILITY=./src/otel-collector/otelcol-config-observability.yml
+ OTEL_COLLECTOR_CONFIG_EXTRAS=./src/otel-collector/otelcol-config-extras.yml
+ OTEL_EXPORTER_OTLP_ENDPOINT=http://${OTEL_COLLECTOR_HOST}:${OTEL_COLLECTOR_PORT_GRPC}
+-PUBLIC_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://localhost:8080/otlp-http/v1/traces
++# The browser's trace endpoint follows ENVOY_PORT and is derived in compose.yaml;
++# hardcoding it here is how the browser kept posting to :8080 after the proxy moved.
++# Set it (here or in .env.override) only to point somewhere else entirely.
++#PUBLIC_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://localhost:8080/otlp-http/v1/traces
+ 
+ # OpenTelemetry Resource Definitions
+ OTEL_SERVICE_NAMESPACE=opentelemetry-demo
+@@ -147,7 +163,34 @@ KAFKA_PORT=9092
+ KAFKA_HOST=kafka
+ KAFKA_ADDR=${KAFKA_HOST}:${KAFKA_PORT}
+ KAFKA_TOPIC=orders
++# Records that can never be processed are moved here instead of being dropped.
++KAFKA_TOPIC_DLQ=orders.dlq
++KAFKA_TOPIC_PARTITIONS=3
++# A single broker can only hold one replica, so the durability settings below are
++# raised by compose.kafka-cluster.yaml rather than here. See src/kafka/README.md.
++KAFKA_TOPIC_REPLICATION_FACTOR=1
++KAFKA_TOPIC_MIN_INSYNC_REPLICAS=1
++# Lets consumers fetch from a replica in their own rack instead of always from
++# the leader. Only has an effect once there is more than one replica.
++KAFKA_CLIENT_RACK=zone-a
++# Replicas per consumer group, used by compose.kafka-scale.yaml. Anything above
++# KAFKA_TOPIC_PARTITIONS is idle, since a partition has one owner per group.
++KAFKA_CONSUMER_REPLICAS=3
+ KAFKA_DOCKERFILE=./src/kafka/Dockerfile
++# Experiment knobs, unset by default so the services run their reliable defaults.
++# Each one exists so a trade-off from Kafka: The Definitive Guide can be reproduced
++# without editing code; the procedures are in src/kafka/PARAMETER-MAP-TESTS.md.
++# Producer (checkout):    KAFKA_PRODUCER_ACKS=all|1|0  KAFKA_PRODUCER_IDEMPOTENCE=true|false
++#                         KAFKA_PRODUCER_LINGER=0s|500ms|...  KAFKA_PRODUCER_BATCH_BYTES=0|65536|...
++# Consumers (accounting + fraud-detection):
++#                         KAFKA_AUTO_OFFSET_RESET=earliest|latest
++#                         KAFKA_ISOLATION_LEVEL=read_committed|read_uncommitted
++#                         KAFKA_ASSIGNMENT_STRATEGY=cooperative-sticky|range|roundrobin|sticky
++#                         KAFKA_MAX_POLL_INTERVAL_MS / KAFKA_SESSION_TIMEOUT_MS / KAFKA_HEARTBEAT_INTERVAL_MS
++#                         KAFKA_GROUP_INSTANCE_ID (static membership; never with the scale overlay)
++# fraud-detection only:   KAFKA_MAX_POLL_RECORDS (default 50)
++#                         KAFKA_CLIENT_LOG_LEVEL=warn|info (default warn; info shows the
++#                         Kafka client's own config dump and rebalance logging)
+ 
+ # Valkey
+ VALKEY_PORT=6379
+@@ -178,7 +221,13 @@ OPENSEARCH_HOST=opensearch
+ OPENSEARCH_PORT=9200
+ 
+ # Prometheus
++# PROMETHEUS_PORT is the port inside the container and does not move: prometheus
++# runs without --web.listen-address, and both the grafana datasource and the
++# collector's OTLP exporter name prometheus:9090 directly. PROMETHEUS_HOST_PORT is
++# the published one and is the side to change -- set it in .env.override when the
++# host already runs something on 9090.
+ PROMETHEUS_PORT=9090
++PROMETHEUS_HOST_PORT=9090
+ PROMETHEUS_HOST=prometheus
+ PROMETHEUS_ADDR=${PROMETHEUS_HOST}:${PROMETHEUS_PORT}
+ 
+diff --git a/.env.override b/.env.override
+index 2dfb0710..e69de29b 100644
+--- a/.env.override
++++ b/.env.override
+@@ -1,12 +0,0 @@
+-# DO NOT PUSH CHANGES OF THIS FILE TO opentelemetry/opentelemetry-demo
+-# PLACE YOUR .env ENVIRONMENT VARIABLES OVERRIDES IN THIS FILE
+-
+-
+-# To use a real OpenAI API-compatible LLM,
+-# set the appropriate values for the target LLM
+-# Required permissions:
+-# [Models and Model capabilities]
+-
+-#LLM_BASE_URL=https://api.openai.com/v1
+-#LLM_MODEL=gpt-4o-mini
+-#OPENAI_API_KEY=<replace with API key>
+diff --git a/.gitignore b/.gitignore
+index 5afbbde4..793c78b2 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -58,3 +58,10 @@ src/frontend/cypress/screenshots
+ src/shipping/target/
+ 
+ !src/currency/build
++
++# The replication-factor lab accumulates its phase results here.
++.replication-lab/
++
++# TLS material for the multi-node Kafka cluster. Real keys, generated locally by
++# src/kafka/multinode-certs.sh; a copy in a commit is a copy on everyone.
++secrets/
+diff --git a/.markdownlint.yaml b/.markdownlint.yaml
+index 1ec041d1..cce25ff8 100644
+--- a/.markdownlint.yaml
++++ b/.markdownlint.yaml
+@@ -8,3 +8,10 @@ default: true
+ MD013:
+   code_blocks: false
+   tables: false
++
++# Several documents here answer the same set of questions chapter by chapter,
++# so the same subsection headings recur down a single file. That is the
++# structure, not a mistake. Only flag a repeat under the same parent heading,
++# where it really is a duplicate rather than a parallel section.
++MD024:
++  siblings_only: true
+diff --git a/Makefile b/Makefile
+index acab9427..7f756edd 100644
+--- a/Makefile
++++ b/Makefile
+@@ -20,6 +20,8 @@ DOCKER_COMPOSE_ENV=--env-file .env --env-file .env.override
+ #   Core (minimal):             compose.yaml
+ #   Full (adds Kafka group):    compose.yaml + compose.full.yaml
+ #   With observability stack:   + compose.observability.yaml
++#   With a replicated Kafka:    + compose.kafka-cluster.yaml
++#   With scaled consumers:      + compose.kafka-scale.yaml
+ #   With extras customizations: + compose.extras.yaml (always last)
+ DOCKER_COMPOSE_FILES_CORE=-f compose.yaml
+ DOCKER_COMPOSE_FILES_FULL=$(DOCKER_COMPOSE_FILES_CORE) -f compose.full.yaml
+@@ -28,10 +30,18 @@ DOCKER_COMPOSE_FILES_PROFILING=-f compose.profiling.yaml
+ DOCKER_COMPOSE_FILES_EXTRAS=-f compose.extras.yaml
+ DOCKER_COMPOSE_FILES_TESTS=-f compose.tests.yaml
+ DOCKER_COMPOSE_FILES_AGENT=-f compose.agent.yaml
++DOCKER_COMPOSE_FILES_KAFKA_CLUSTER=-f compose.kafka-cluster.yaml
++DOCKER_COMPOSE_FILES_KAFKA_SCALE=-f compose.kafka-scale.yaml
+ 
+ # Default: full demo + observability stack + extras stub
+ DOCKER_COMPOSE_FILES=$(DOCKER_COMPOSE_FILES_FULL) $(DOCKER_COMPOSE_FILES_OBSERVABILITY) $(DOCKER_COMPOSE_FILES_EXTRAS)
+ 
++# Flags every start target passes to `docker compose up`. Overridable so that
++# --force-recreate can be dropped on hosts where recreating a container with bind
++# mounts is unreliable, e.g. Rancher Desktop on WSL:
++#   make start DOCKER_COMPOSE_UP_FLAGS="--remove-orphans --detach"
++DOCKER_COMPOSE_UP_FLAGS ?= --force-recreate --remove-orphans --detach
++
+ # Accept either `service=` or `SERVICE=` for single-service targets (build, restart, redeploy).
+ # Must be evaluated at file scope; an `ifdef SERVICE` block inside a recipe is a shell command,
+ # not a Make conditional, so the alias never takes effect there.
+@@ -234,7 +244,7 @@ run-telemetry-tests-minimal: start-minimal
+ 
+ .PHONY: run-telemetry-tests-agentic
+ run-telemetry-tests-agentic:
+-	$(DOCKER_COMPOSE_CMD) $(DOCKER_COMPOSE_ENV) $(DOCKER_COMPOSE_FILES) $(DOCKER_COMPOSE_FILES_AGENT) up --force-recreate --remove-orphans --detach
++	$(DOCKER_COMPOSE_CMD) $(DOCKER_COMPOSE_ENV) $(DOCKER_COMPOSE_FILES) $(DOCKER_COMPOSE_FILES_AGENT) up $(DOCKER_COMPOSE_UP_FLAGS)
+ 	$(DOCKER_CMD) build -t opentelemetry-demo-telemetry-tests ./test/telemetry
+ 	@touch .env.override
+ 	@set +e; \
+@@ -277,7 +287,7 @@ check-clean-work-tree:
+ 
+ .PHONY: start
+ start:
+-	$(DOCKER_COMPOSE_CMD) $(DOCKER_COMPOSE_ENV) $(DOCKER_COMPOSE_FILES) up --force-recreate --remove-orphans --detach
++	$(DOCKER_COMPOSE_CMD) $(DOCKER_COMPOSE_ENV) $(DOCKER_COMPOSE_FILES) up $(DOCKER_COMPOSE_UP_FLAGS)
+ 	@echo ""
+ 	@echo "OpenTelemetry Demo is running."
+ 	@echo "Go to http://localhost:8080 for the demo UI."
+@@ -288,7 +298,7 @@ start:
+ 
+ .PHONY: start-minimal
+ start-minimal:
+-	$(DOCKER_COMPOSE_CMD) $(DOCKER_COMPOSE_ENV) $(DOCKER_COMPOSE_FILES_CORE) $(DOCKER_COMPOSE_FILES_OBSERVABILITY) $(DOCKER_COMPOSE_FILES_EXTRAS) up --force-recreate --remove-orphans --detach
++	$(DOCKER_COMPOSE_CMD) $(DOCKER_COMPOSE_ENV) $(DOCKER_COMPOSE_FILES_CORE) $(DOCKER_COMPOSE_FILES_OBSERVABILITY) $(DOCKER_COMPOSE_FILES_EXTRAS) up $(DOCKER_COMPOSE_UP_FLAGS)
+ 	@echo ""
+ 	@echo "OpenTelemetry Demo in minimal mode is running."
+ 	@echo "Go to http://localhost:8080 for the demo UI."
+@@ -299,7 +309,7 @@ start-minimal:
+ 
+ .PHONY: start-no-o11y
+ start-no-o11y:
+-	$(DOCKER_COMPOSE_CMD) $(DOCKER_COMPOSE_ENV) $(DOCKER_COMPOSE_FILES_FULL) $(DOCKER_COMPOSE_FILES_EXTRAS) up --force-recreate --remove-orphans --detach
++	$(DOCKER_COMPOSE_CMD) $(DOCKER_COMPOSE_ENV) $(DOCKER_COMPOSE_FILES_FULL) $(DOCKER_COMPOSE_FILES_EXTRAS) up $(DOCKER_COMPOSE_UP_FLAGS)
+ 	@echo ""
+ 	@echo "OpenTelemetry Demo is running (no observability stack)."
+ 	@echo "Go to http://localhost:8080 for the demo UI."
+@@ -308,7 +318,7 @@ start-no-o11y:
+ 
+ .PHONY: start-minimal-no-o11y
+ start-minimal-no-o11y:
+-	$(DOCKER_COMPOSE_CMD) $(DOCKER_COMPOSE_ENV) $(DOCKER_COMPOSE_FILES_CORE) $(DOCKER_COMPOSE_FILES_EXTRAS) up --force-recreate --remove-orphans --detach
++	$(DOCKER_COMPOSE_CMD) $(DOCKER_COMPOSE_ENV) $(DOCKER_COMPOSE_FILES_CORE) $(DOCKER_COMPOSE_FILES_EXTRAS) up $(DOCKER_COMPOSE_UP_FLAGS)
+ 	@echo ""
+ 	@echo "OpenTelemetry Demo in minimal mode is running (no observability stack)."
+ 	@echo "Go to http://localhost:8080 for the demo UI."
+@@ -317,7 +327,7 @@ start-minimal-no-o11y:
+ 
+ .PHONY: start-profiling
+ start-profiling:
+-	$(DOCKER_COMPOSE_CMD) $(DOCKER_COMPOSE_ENV) $(DOCKER_COMPOSE_FILES_FULL) $(DOCKER_COMPOSE_FILES_OBSERVABILITY) $(DOCKER_COMPOSE_FILES_PROFILING) $(DOCKER_COMPOSE_FILES_EXTRAS) up --force-recreate --remove-orphans --detach
++	$(DOCKER_COMPOSE_CMD) $(DOCKER_COMPOSE_ENV) $(DOCKER_COMPOSE_FILES_FULL) $(DOCKER_COMPOSE_FILES_OBSERVABILITY) $(DOCKER_COMPOSE_FILES_PROFILING) $(DOCKER_COMPOSE_FILES_EXTRAS) up $(DOCKER_COMPOSE_UP_FLAGS)
+ 	@echo ""
+ 	@echo "OpenTelemetry Demo in profiling mode is running."
+ 	@echo "Go to http://localhost:8080 for the demo UI."
+@@ -326,9 +336,132 @@ start-profiling:
+ 	@echo "Go to http://localhost:8080/profiles/ for the Firepit UI."
+ 	@echo "Go to http://localhost:8080/telemetry/ for the Weaver generated telemetry documentation."
+ 
++.PHONY: start-kafka-cluster
++start-kafka-cluster:
++	$(DOCKER_COMPOSE_CMD) $(DOCKER_COMPOSE_ENV) $(DOCKER_COMPOSE_FILES_FULL) $(DOCKER_COMPOSE_FILES_OBSERVABILITY) $(DOCKER_COMPOSE_FILES_KAFKA_CLUSTER) $(DOCKER_COMPOSE_FILES_EXTRAS) up $(DOCKER_COMPOSE_UP_FLAGS)
++	@echo ""
++	@echo "OpenTelemetry Demo with a three broker Kafka cluster is running."
++	@echo "The orders topic uses replication.factor=3 and min.insync.replicas=2."
++	@echo "Go to http://localhost:8080 for the demo UI."
++	@echo "Go to http://localhost:8080/jaeger/ui for the Jaeger UI."
++	@echo "Go to http://localhost:8080/grafana/ for the Grafana UI."
++	@echo "Go to http://localhost:8080/telemetry/ for the Weaver generated telemetry documentation."
++
++# The three brokers and nothing else.
++#
++# start-kafka-cluster brings up the whole demo alongside them -- frontend,
++# Jaeger, Grafana, Prometheus, OpenSearch, two dozen images -- and the Kafka
++# labs and tests need none of it: they create their own topics and run their own
++# producers and consumers. On a slow link that is the difference between one
++# image and twenty-five, which is where `make start-kafka-cluster` tends to die
++# with a registry timeout.
++#
++# Deliberately not $(DOCKER_COMPOSE_UP_FLAGS): --force-recreate would rebuild
++# the containers on every invocation, and these brokers keep their log
++# directories inside the container, so re-running it would silently destroy
++# every topic. This target is meant to be safe to repeat. --wait returns only
++# once the healthchecks pass, so a lab started on the next line finds a broker
++# that can serve metadata rather than one that has merely opened a port.
++#
++# Use `make start-kafka-cluster` instead when you need the demo's own orders
++# traffic: the orders topic is provisioned by checkout at startup, and nothing
++# here starts checkout.
++.PHONY: start-kafka-streams-cluster
++start-kafka-streams-cluster:
++	./src/kafka/start-streams-cluster.sh
++
++.PHONY: start-kafka-brokers
++start-kafka-brokers:
++	$(DOCKER_COMPOSE_CMD) $(DOCKER_COMPOSE_ENV) $(DOCKER_COMPOSE_FILES_FULL) $(DOCKER_COMPOSE_FILES_KAFKA_CLUSTER) up --no-deps --detach --wait kafka kafka-2 kafka-3
++	@echo ""
++	@echo "Three Kafka brokers are running, with no other demo service."
++	@echo "Bootstrap: kafka:9092,kafka-2:9092,kafka-3:9092 (localhost:9092 from the host)."
++	@echo ""
++	@echo "  ./src/kafka/replication-lab.sh matrix     the replication-factor table"
++	@echo "  ./src/kafka/consumer-lab.sh commits       chapter 4's offset commits"
++	@echo "  make run-kafka-rebalance-test             rebalance timing, static membership"
++	@echo "  make run-kafka-reliability-test           acknowledged records survive a leader"
++	@echo ""
++	@echo "Stop them with: make stop"
++
++.PHONY: start-kafka-scale
++start-kafka-scale:
++	$(DOCKER_COMPOSE_CMD) $(DOCKER_COMPOSE_ENV) $(DOCKER_COMPOSE_FILES_FULL) $(DOCKER_COMPOSE_FILES_OBSERVABILITY) $(DOCKER_COMPOSE_FILES_KAFKA_SCALE) $(DOCKER_COMPOSE_FILES_EXTRAS) up $(DOCKER_COMPOSE_UP_FLAGS)
++	@echo ""
++	@echo "OpenTelemetry Demo with $${KAFKA_CONSUMER_REPLICAS:-3} replicas of each Kafka consumer is running."
++	@echo "The orders topic partitions are split between the replicas of each group."
++	@echo "Go to http://localhost:8080 for the demo UI."
++	@echo "Go to http://localhost:8080/jaeger/ui for the Jaeger UI."
++
++# Needs a running demo. Use start-kafka-cluster first for the leader-failure
++# scenario, which cannot run against a single broker.
++.PHONY: run-kafka-reliability-test
++run-kafka-reliability-test:
++	./test/kafka-reliability/run-reliability-test.sh
++
++# Chapter 6 and 7's in-sync replica set: how long a dead replica takes to leave
++# it and which timeout decides that, how the three diagnostic states differ,
++# where leadership goes, and that it repairs itself. Needs three brokers; skips
++# on one.
++.PHONY: run-kafka-isr-test
++run-kafka-isr-test:
++	./test/kafka-isr/run-isr-test.sh
++
++# Chapter 4's rebalancing: measures what each way of losing or gaining a
++# consumer actually costs -- a polite leave, a crash, a restart under static
++# membership, and a consumer past the partition count. Plain console consumers,
++# so it needs no demo service and no rebuild.
++.PHONY: run-kafka-rebalance-test
++run-kafka-rebalance-test:
++	./test/kafka-rebalance/run-rebalance-test.sh
++
++# Chapter 13's monitoring: injects a broker failure and checks that the CLI
++# diagnostics and the Prometheus metrics report the same event, then that both
++# recover. Needs prometheus for the metric half and start-kafka-cluster for the
++# under-replicated scenario; it skips rather than fails when they are absent.
++.PHONY: run-kafka-monitoring-test
++run-kafka-monitoring-test:
++	./test/kafka-monitoring/run-monitoring-test.sh
++
++# Chapter 9's failed-record contract, against the demo's own consumers: an
++# unparseable record is dead-lettered once per group with its origin and
++# headers intact and the partition keeps moving, while a database outage is
++# retried rather than dead-lettered. Needs accounting and fraud-detection up;
++# the retry scenario stops astronomy-db briefly and skips when it is absent.
++.PHONY: run-kafka-pipeline-test
++run-kafka-pipeline-test:
++	./test/kafka-pipeline/run-pipeline-test.sh
++
++# Chapter 7's replication factor, as a decision table: for each
++# (replication.factor, min.insync.replicas) pair, what still accepts writes and
++# what is still readable with one broker down and with two. Needs the three
++# brokers of compose.kafka-cluster.yaml; it stops two of them and restarts them.
++.PHONY: run-kafka-replication-lab
++run-kafka-replication-lab:
++	./src/kafka/replication-lab.sh matrix
++
++# Chapter 7's other claim: an acknowledgement means the in-sync replicas have
++# the record, not that a disk does. Reads the flush settings back, SIGKILLs a
++# leader to show the page cache outlives the process, then destroys one
++# broker's copy to show what the other two are for.
++.PHONY: run-kafka-durability-test
++run-kafka-durability-test:
++	./src/kafka/replication-lab.sh durability
++
++# Chapter 8's transaction guarantees: zombie fencing, abort visibility, atomic
++# multi-topic writes and consume-process-produce. Runs on the lab's own topics.
++.PHONY: run-kafka-transactions-lab
++run-kafka-transactions-lab:
++	./src/kafka/transactions-lab.sh topics
++	./src/kafka/transactions-lab.sh run
++
++.PHONY: run-kafka-commits-lab
++run-kafka-commits-lab:
++	./src/kafka/consumer-lab.sh commits
++
+ .PHONY: start-agentic
+ start-agentic:
+-	$(DOCKER_COMPOSE_CMD) $(DOCKER_COMPOSE_ENV) $(DOCKER_COMPOSE_FILES) $(DOCKER_COMPOSE_FILES_AGENT) up --force-recreate --remove-orphans --detach
++	$(DOCKER_COMPOSE_CMD) $(DOCKER_COMPOSE_ENV) $(DOCKER_COMPOSE_FILES) $(DOCKER_COMPOSE_FILES_AGENT) up $(DOCKER_COMPOSE_UP_FLAGS)
+ 	@echo ""
+ 	@echo "OpenTelemetry Demo with the agent, mcp and chatbot is running."
+ 	@echo "Go to http://localhost:8080 for the demo UI."
+@@ -344,6 +477,8 @@ stop:
+ 	$(DOCKER_COMPOSE_CMD) $(DOCKER_COMPOSE_ENV) $(DOCKER_COMPOSE_FILES) $(DOCKER_COMPOSE_FILES_AGENT) down --remove-orphans --volumes
+ 	$(DOCKER_COMPOSE_CMD) $(DOCKER_COMPOSE_ENV) $(DOCKER_COMPOSE_FILES) $(DOCKER_COMPOSE_FILES_PROFILING) down --remove-orphans --volumes
+ 	$(DOCKER_COMPOSE_CMD) $(DOCKER_COMPOSE_ENV) $(DOCKER_COMPOSE_FILES) $(DOCKER_COMPOSE_FILES_TESTS) down --remove-orphans --volumes
++	$(DOCKER_COMPOSE_CMD) $(DOCKER_COMPOSE_ENV) $(DOCKER_COMPOSE_FILES) $(DOCKER_COMPOSE_FILES_KAFKA_CLUSTER) down --remove-orphans --volumes
++	$(DOCKER_COMPOSE_CMD) $(DOCKER_COMPOSE_ENV) $(DOCKER_COMPOSE_FILES) $(DOCKER_COMPOSE_FILES_KAFKA_SCALE) down --remove-orphans --volumes
+ 	@echo ""
+ 	@echo "OpenTelemetry Demo is stopped."
+ 
+diff --git a/compose.agent.yaml b/compose.agent.yaml
+index df40f6b1..ce6964c0 100644
+--- a/compose.agent.yaml
++++ b/compose.agent.yaml
+@@ -25,7 +25,7 @@ services:
+           memory: 500M
+     restart: unless-stopped
+     ports:
+-      - "${AGENT_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${AGENT_PORT}"
+     volumes:
+       - ./src/agent/fixtures:/app/fixtures
+     environment:
+@@ -73,7 +73,7 @@ services:
+           memory: 500M
+     restart: unless-stopped
+     ports:
+-      - "${MCP_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${MCP_PORT}"
+     environment:
+       - TRACELOOP_BASE_URL
+       - MCP_ENDPOINT
+@@ -104,7 +104,7 @@ services:
+           memory: 500M
+     restart: unless-stopped
+     ports:
+-      - "${CHATBOT_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${CHATBOT_PORT}"
+     environment:
+       - AGENT_PORT
+       - AGENT_ENDPOINT
+diff --git a/compose.extras.yaml b/compose.extras.yaml
+index 06e72acd..c278f270 100644
+--- a/compose.extras.yaml
++++ b/compose.extras.yaml
+@@ -24,3 +24,11 @@
+ #         condition: service_started
+ #
+ # Then add your exporter config to src/otel-collector/otelcol-config-extras.yml.
++#
++# Note for this fork: giving the broker a named volume so its topics survive a
++# container recreate belongs in compose.kafka-data.yaml, and is opt-in rather
++# than set here. Putting it in this file makes it apply to every make target,
++# which sounds convenient and is a trap: the volume needs the broker image this
++# branch builds, so on a machine that has not run `make build service=kafka` the
++# demo does not start at all. See src/kafka/README.en.md, "When a restart empties
++# the broker".
+diff --git a/compose.full.yaml b/compose.full.yaml
+index 1e99c194..7200102e 100644
+--- a/compose.full.yaml
++++ b/compose.full.yaml
+@@ -20,11 +20,24 @@ services:
+     deploy:
+       resources:
+         limits:
+-          memory: 160M
++          # Measured under the load generator: 135.2 MiB, 84.5% of upstream's 160M.
++          # Nothing had been killed at that point, and .NET reads the cgroup limit
++          # itself -- its heap hard limit defaults to 75% of it -- so this is a
++          # margin for the rest, not a fix for a crash.
++          memory: 256M
+     restart: unless-stopped
+     environment:
+       - KAFKA_ADDR
+       - KAFKA_TOPIC
++      - KAFKA_TOPIC_DLQ
++      - KAFKA_CLIENT_RACK
++      - KAFKA_GROUP_INSTANCE_ID
++      - KAFKA_AUTO_OFFSET_RESET
++      - KAFKA_ISOLATION_LEVEL
++      - KAFKA_ASSIGNMENT_STRATEGY
++      - KAFKA_MAX_POLL_INTERVAL_MS
++      - KAFKA_SESSION_TIMEOUT_MS
++      - KAFKA_HEARTBEAT_INTERVAL_MS
+       - OTEL_EXPORTER_OTLP_ENDPOINT=http://${OTEL_COLLECTOR_HOST}:${OTEL_COLLECTOR_PORT_HTTP}
+       - OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE
+       - OTEL_RESOURCE_ATTRIBUTES=${OTEL_RESOURCE_ATTRIBUTES},service.criticality=low
+@@ -56,13 +69,36 @@ services:
+     deploy:
+       resources:
+         limits:
+-          memory: 300M
++          # Measured under the load generator: 294.4 MiB, 98.1% of upstream's 300M,
++          # with 5.6 MiB left. It had not been killed -- a warm JVM stops growing, and
++          # the kernel only kills an allocation it cannot satisfy -- but `-Xmx180m` in
++          # the image bounds the heap alone, and the other ~114 MiB is metaspace, code
++          # cache, the agent and thread stacks, which that flag does not cap. A
++          # `docker exec` lands in this cgroup too, so at 5.6 MiB the act of
++          # diagnosing the service could kill it.
++          memory: 512M
+     restart: unless-stopped
+     environment:
+       - FLAGD_HOST
+       - FLAGD_PORT
+       - KAFKA_ADDR
+       - KAFKA_TOPIC
++      - KAFKA_TOPIC_DLQ
++      - KAFKA_CLIENT_RACK
++      - KAFKA_GROUP_INSTANCE_ID
++      - KAFKA_AUTO_OFFSET_RESET
++      - KAFKA_ISOLATION_LEVEL
++      # The Kafka client's own logging level. Off (warn) by default, because at info
++      # it dumps every client config and narrates each rebalance. Set it to info for
++      # a run that needs to read those -- confirming isolation.level from outside the
++      # process, or watching a rebalance happen. Only this service honours it: the
++      # accounting consumer is .NET and does not log through log4j2.
++      - KAFKA_CLIENT_LOG_LEVEL
++      - KAFKA_ASSIGNMENT_STRATEGY
++      - KAFKA_MAX_POLL_RECORDS
++      - KAFKA_MAX_POLL_INTERVAL_MS
++      - KAFKA_SESSION_TIMEOUT_MS
++      - KAFKA_HEARTBEAT_INTERVAL_MS
+       - OTEL_EXPORTER_OTLP_ENDPOINT=http://${OTEL_COLLECTOR_HOST}:${OTEL_COLLECTOR_PORT_HTTP}
+       - OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE
+       - OTEL_INSTRUMENTATION_KAFKA_EXPERIMENTAL_SPAN_ATTRIBUTES=true
+@@ -97,7 +133,21 @@ services:
+     deploy:
+       resources:
+         limits:
+-          memory: 620M
++          # Upstream sets 620M. That does not hold this fork's broker: the image adds
++          # the OpenTelemetry Java agent, so a 400M heap plus metaspace, code cache,
++          # thread stacks and the agent itself sits right at 620M, and the healthcheck
++          # below briefly puts a second JVM in the same cgroup. The result is a cgroup
++          # OOM kill every ~17 seconds and a broker that restarts forever -- with
++          # `docker inspect` reporting OOMKilled=false, because the victim the kernel
++          # picks is not always PID 1. `dmesg` is where it shows up, as
++          # `oom-kill:constraint=CONSTRAINT_MEMCG`.
++          #
++          # Measured at 1024M on a three-broker cluster with the Streams lab running:
++          # 646, 653 and 763 MiB, so 63%, 64% and 75%. Against 620M those are 104%,
++          # 105% and 123% -- the broker wants more than the whole of the old limit,
++          # which is why it was killed every seventeen seconds rather than now and
++          # then. See src/kafka/README.en.md.
++          memory: 1024M
+     restart: unless-stopped
+     environment:
+       - KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://${KAFKA_HOST}:9092
+@@ -111,12 +161,29 @@ services:
+       - KAFKA_HEAP_OPTS=-Xmx400m -Xms400m
+       # Workaround on OSX for https://bugs.openjdk.org/browse/JDK-8345296
+       - _JAVA_OPTIONS
++    # An open port is not a ready broker. checkout provisions the orders topics the
++    # moment this reports healthy and exits 1 if it cannot, so the window between
++    # "accepting connections" and "serving metadata" is checkout's to lose -- measured
++    # at 2s on an idle machine with a single broker, and unbounded on one recreating
++    # the whole demo at once. Replication factor does not enter into it: creating a
++    # topic needs the metadata path either way.
++    #
++    # Listing topics is the cheapest call that exercises that path. It costs a JVM
++    # (~2s), so it runs often only while starting; once healthy, every 30s is plenty
++    # -- cheaper in steady state than the 5s port check it replaces.
++    #
++    # KAFKA_OPTS is cleared for the probe. The image sets it to load the OTel agent,
++    # and every bin/ script inherits it, so without this each probe starts an
++    # agent-instrumented JVM: slower (measured elsewhere in this tree at 11.4s against
++    # 2.5s) and, inside the broker's own memory cgroup, competing with the broker for
++    # the limit above.
+     healthcheck:
+-      test: nc -z kafka 9092
+-      start_period: 10s
+-      interval: 5s
+-      timeout: 10s
+-      retries: 10
++      test: KAFKA_OPTS= /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list
++      start_period: 90s
++      start_interval: 3s
++      interval: 30s
++      timeout: 20s
++      retries: 5
+     logging:
+       driver: "json-file"
+       options:
+@@ -128,6 +195,14 @@ services:
+     environment:
+       - KAFKA_ADDR
+       - KAFKA_TOPIC
++      - KAFKA_TOPIC_DLQ
++      - KAFKA_TOPIC_PARTITIONS
++      - KAFKA_TOPIC_REPLICATION_FACTOR
++      - KAFKA_TOPIC_MIN_INSYNC_REPLICAS
++      - KAFKA_PRODUCER_ACKS
++      - KAFKA_PRODUCER_IDEMPOTENCE
++      - KAFKA_PRODUCER_LINGER
++      - KAFKA_PRODUCER_BATCH_BYTES
+     depends_on:
+       kafka:
+         condition: service_healthy
+diff --git a/compose.observability.yaml b/compose.observability.yaml
+index f5e8d461..f198017d 100644
+--- a/compose.observability.yaml
++++ b/compose.observability.yaml
+@@ -21,8 +21,8 @@ services:
+           memory: 1200M
+     restart: unless-stopped
+     ports:
+-      - "${JAEGER_UI_PORT}"
+-      - "${JAEGER_GRPC_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${JAEGER_UI_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${JAEGER_GRPC_PORT}"
+     environment:
+       - JAEGER_HOST
+       - JAEGER_GRPC_PORT
+@@ -50,11 +50,16 @@ services:
+     restart: unless-stopped
+     environment:
+       - "GF_INSTALL_PLUGINS=grafana-opensearch-datasource"
++      # The provisioned data links point back at the demo through the proxy, so
++      # they have to follow it when its published port moves. Grafana substitutes
++      # an unset variable with nothing, which would leave http://localhost:/ --
++      # hence the explicit fallback rather than a bare pass-through.
++      - ENVOY_PORT=${ENVOY_PORT:-8080}
+     volumes:
+       - ./src/grafana/grafana.ini:/etc/grafana/grafana.ini
+       - ./src/grafana/provisioning/:/etc/grafana/provisioning/
+     ports:
+-      - "${GRAFANA_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${GRAFANA_PORT}"
+     logging:
+       driver: "json-file"
+       options:
+@@ -80,10 +85,28 @@ services:
+     deploy:
+       resources:
+         limits:
+-          memory: 200M
++          # Upstream's 200M is sized for the single-broker demo. This fork sends it
++          # considerably more: the kafkametrics receiver produces series per topic and
++          # per partition, and the three-broker cluster plus the labs' topics --
++          # __consumer_offsets alone has fifty partitions -- multiply that out. Past
++          # the limit the cgroup OOM killer takes the process, `restart:
++          # unless-stopped` brings it back, and it loops. The exit code names it: 137
++          # is SIGKILL, where the broker's OOM showed up as 143.
++          #
++          # Measured on a three-broker cluster with the Streams lab running: 367 MiB
++          # shortly after a restart. That is 72% of 512M, which was the first guess and
++          # is too tight -- a young TSDB head grows as it fills, and it is compacted
++          # only every couple of hours, so the figure to leave room for is not the one
++          # you see just after a start. At 1024M the same reading is 36%.
++          #
++          # retention.time does not govern this. The head block and the OTLP receiver
++          # do. To re-measure on your own host: `docker stats prometheus`.
++          memory: 1024M
+     restart: unless-stopped
+     ports:
+-      - "${PROMETHEUS_PORT}:${PROMETHEUS_PORT}"
++      # Only the published side is configurable. The container port is named
++      # directly by the grafana datasource and the collector; see .env.
++      - "${DOCKER_BIND_IP:-127.0.0.1}:${PROMETHEUS_HOST_PORT}:${PROMETHEUS_PORT}"
+     logging:
+       driver: "json-file"
+       options:
+@@ -122,7 +145,7 @@ services:
+         soft: 65536
+         hard: 65536
+     ports:
+-      - "9200"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::9200"
+     healthcheck:
+       test: curl -s http://localhost:9200/_cluster/health | grep -E '"status":"(green|yellow)"'
+       start_period: 10s
+diff --git a/compose.profiling.yaml b/compose.profiling.yaml
+index d287a0c0..fb5ab4ae 100644
+--- a/compose.profiling.yaml
++++ b/compose.profiling.yaml
+@@ -32,6 +32,6 @@ services:
+     image: ${FIREPIT_IMAGE}
+     container_name: firepit
+     ports:
+-      - "${FIREPIT_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${FIREPIT_PORT}"
+     environment:
+       - BASE_PATH=/profiles
+diff --git a/compose.yaml b/compose.yaml
+index 9336f8ee..a2b671e9 100644
+--- a/compose.yaml
++++ b/compose.yaml
+@@ -45,8 +45,8 @@ services:
+           memory: 300M
+     restart: unless-stopped
+     ports:
+-      - "${AD_PORT}"
+-      - "${AD_PROMETHEUS_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${AD_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${AD_PROMETHEUS_PORT}"
+     environment:
+       - AD_PORT
+       - AD_PROMETHEUS_PORT
+@@ -90,7 +90,7 @@ services:
+           memory: 160M
+     restart: unless-stopped
+     ports:
+-      - "${CART_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${CART_PORT}"
+     environment:
+       - CART_PORT
+       - FLAGD_HOST
+@@ -122,10 +122,28 @@ services:
+     deploy:
+       resources:
+         limits:
+-          memory: 20M
++          # Measured under the load generator: 16.8 MiB at upstream's 20M, 84% of
++          # upstream's 20M, and it was OOM killed at that limit. The kernel log names
++          # the trigger, and it is not the service: `grpc_health_pro invoked
++          # oom-killer`. The readiness probe is a separate process in the same cgroup,
++          # and in 20M even a small Go binary is a meaningful share of it -- the same
++          # shape as the broker's probe, which forked a JVM into the broker's cgroup.
++          #
++          # `docker inspect` is no help here either: it reports OOMKilled=false,
++          # because the process the kernel picked was not PID 1. RestartCount is the
++          # signal, and dmesg is the record.
++          #
++          # 64M settled at 20.9 MiB, and then 47.75 MiB once the load generator was
++          # busier -- the same binary, 74.6% of the same limit. GOMEMLIMIT has to be
++          # raised with the limit, which is the part that was missed when this went
++          # from 20M to 64M: it stayed at the 16MiB that suited 20M, so the runtime
++          # was told to hold a total it could not hold and collected harder for
++          # nothing. It is kept under the limit rather than at it, because the
++          # readiness probe allocates in this cgroup too.
++          memory: 128M
+     restart: unless-stopped
+     ports:
+-      - "${CHECKOUT_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${CHECKOUT_PORT}"
+     environment:
+       - FLAGD_HOST
+       - FLAGD_PORT
+@@ -136,7 +154,7 @@ services:
+       - PAYMENT_ADDR
+       - PRODUCT_CATALOG_ADDR
+       - SHIPPING_ADDR
+-      - GOMEMLIMIT=16MiB
++      - GOMEMLIMIT=100MiB
+       - OTEL_EXPORTER_OTLP_ENDPOINT=http://${OTEL_COLLECTOR_HOST}:${OTEL_COLLECTOR_PORT_HTTP}
+       - OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+       - OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE
+@@ -187,7 +205,7 @@ services:
+           memory: 20M
+     restart: unless-stopped
+     ports:
+-      - "${CURRENCY_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${CURRENCY_PORT}"
+     environment:
+       - CURRENCY_PORT
+       - IPV6_ENABLED
+@@ -222,7 +240,7 @@ services:
+           memory: 100M
+     restart: unless-stopped
+     ports:
+-      - "${EMAIL_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${EMAIL_PORT}"
+     environment:
+       - APP_ENV=production
+       - EMAIL_PORT
+@@ -258,7 +276,7 @@ services:
+           memory: 250M
+     restart: unless-stopped
+     ports:
+-      - "${FRONTEND_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${FRONTEND_PORT}"
+     environment:
+       - PORT=${FRONTEND_PORT}
+       - FRONTEND_ADDR
+@@ -273,7 +291,14 @@ services:
+       - OTEL_RESOURCE_ATTRIBUTES=${OTEL_RESOURCE_ATTRIBUTES},service.criticality=critical
+       - ENV_PLATFORM
+       - OTEL_SERVICE_NAME=frontend
+-      - PUBLIC_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
++      # The address the USER'S BROWSER sends its spans to, so it has to be the
++      # proxy's published port as seen from the host -- and that port moves (see
++      # "When a host port is already taken" in src/kafka/README.en.md). Derived here,
++      # after every env file is merged, rather than hardcoded in .env: an .env line
++      # cannot see ENVOY_PORT, which is defined later in the file and overridable
++      # from .env.override. Setting PUBLIC_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
++      # yourself (e.g. a hostname other than localhost) still wins.
++      - PUBLIC_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=${PUBLIC_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-http://localhost:${ENVOY_PORT}/otlp-http/v1/traces}
+       - OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE
+       - WEB_OTEL_SERVICE_NAME=frontend-web
+       - OTEL_COLLECTOR_HOST
+@@ -325,8 +350,8 @@ services:
+           memory: 90M
+     restart: unless-stopped
+     ports:
+-      - "${ENVOY_PORT}:${ENVOY_PORT}"
+-      - "${ENVOY_ADMIN_PORT}:${ENVOY_ADMIN_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}:${ENVOY_PORT}:${ENVOY_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}:${ENVOY_ADMIN_PORT}:${ENVOY_ADMIN_PORT}"
+     environment:
+       - FRONTEND_PORT
+       - FRONTEND_HOST
+@@ -387,7 +412,7 @@ services:
+           memory: 120M
+     restart: unless-stopped
+     ports:
+-      - "${IMAGE_PROVIDER_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${IMAGE_PROVIDER_PORT}"
+     environment:
+       - IMAGE_PROVIDER_PORT
+       - OTEL_COLLECTOR_HOST
+@@ -417,7 +442,16 @@ services:
+     deploy:
+       resources:
+         limits:
+-          memory: 512M
++          # This is k6 on Grafana's with-browser image, and the cgroup OOM killed both
++          # of its processes at upstream's 512M: k6 itself at 330 MiB anon-rss, and
++          # Chromium. Measured settled at 1024M under the demo's own load: 505.5 MiB
++          # across 140 threads, which is 49% here and would have been 98.7% of 512M.
++          # That is the whole story -- it wanted almost exactly the old limit, so any
++          # spike, or Chromium starting, went over it.
++          #
++          # The headless browser is the expensive half. Raising LOAD_GENERATOR_VUS or
++          # setting K6_BROWSER_ENABLED=true grows this again.
++          memory: 1024M
+     restart: unless-stopped
+     environment:
+       - LOAD_GENERATOR_VUS
+@@ -465,7 +499,7 @@ services:
+           memory: 140M
+     restart: unless-stopped
+     ports:
+-      - "${PAYMENT_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${PAYMENT_PORT}"
+     environment:
+       - IPV6_ENABLED
+       - PAYMENT_PORT
+@@ -511,15 +545,23 @@ services:
+     deploy:
+       resources:
+         limits:
+-          memory: 20M
++          # Measured under the load generator: 18.2 MiB at upstream's 20M, 91% of it,
++          # with its own grpc_health_probe in the same cgroup. At 64M it settles at
++          # 34.4 MiB, 54%, and two other numbers fall with it for the same work: CPU
++          # from 92.9% to 12.1%, and block I/O read from 1.17 TB to 21 MB. That pair is
++          # the tell. A cgroup too small for the working set makes the kernel reclaim
++          # file pages that the process then reads again, so the cost shows up as
++          # reclaim CPU and as an absurd amount of re-reading -- not as a crash. Raised
++          # for the same reason as checkout above, and GOMEMLIMIT below with it.
++          memory: 64M
+     restart: unless-stopped
+     ports:
+-      - "${PRODUCT_CATALOG_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${PRODUCT_CATALOG_PORT}"
+     environment:
+       - PRODUCT_CATALOG_PORT
+       - FLAGD_HOST
+       - FLAGD_PORT
+-      - GOMEMLIMIT=16MiB
++      - GOMEMLIMIT=50MiB
+       - OTEL_EXPORTER_OTLP_ENDPOINT
+       - OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE
+       - OTEL_RESOURCE_ATTRIBUTES=${OTEL_RESOURCE_ATTRIBUTES},service.criticality=high
+@@ -562,7 +604,7 @@ services:
+           memory: 40M
+     restart: unless-stopped
+     ports:
+-      - "${QUOTE_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${QUOTE_PORT}"
+     environment:
+       - IPV6_ENABLED
+       - OTEL_EXPORTER_OTLP_ENDPOINT=http://${OTEL_COLLECTOR_HOST}:${OTEL_COLLECTOR_PORT_HTTP}
+@@ -598,7 +640,7 @@ services:
+           memory: 500M               # This is high to enable supporting the recommendationCache feature flag use case
+     restart: unless-stopped
+     ports:
+-      - "${RECOMMENDATION_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${RECOMMENDATION_PORT}"
+     environment:
+       - RECOMMENDATION_PORT
+       - PRODUCT_CATALOG_ADDR
+@@ -640,7 +682,7 @@ services:
+           memory: 20M
+     restart: unless-stopped
+     ports:
+-      - "${SHIPPING_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${SHIPPING_PORT}"
+     environment:
+       - IPV6_ENABLED
+       - SHIPPING_PORT
+@@ -693,8 +735,8 @@ services:
+       "file:./etc/flagd/demo.flagd.json"
+     ]
+     ports:
+-      - "${FLAGD_PORT}"
+-      - "${FLAGD_OFREP_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${FLAGD_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${FLAGD_OFREP_PORT}"
+     volumes:
+       - ./src/flagd:/etc/flagd
+     logging: *logging
+@@ -722,7 +764,7 @@ services:
+       - SECRET_KEY_BASE=yYrECL4qbNwleYInGJYvVnSkwJuSQJ4ijPTx5tirGUXrbznFIBFVJdPl5t6O9ASw
+       - PHX_HOST=localhost
+     ports:
+-      - "${FLAGD_UI_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${FLAGD_UI_PORT}"
+     healthcheck:
+       test: ["CMD", "bash", "-c", "echo > /dev/tcp/localhost/${FLAGD_UI_PORT}"]
+       start_period: 10s
+@@ -752,7 +794,7 @@ services:
+           memory: 100M
+     restart: unless-stopped
+     ports:
+-      - "${TELEMETRY_DOCS_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${TELEMETRY_DOCS_PORT}"
+     environment:
+       - TELEMETRY_DOCS_PORT
+       - OTEL_COLLECTOR_HOST
+@@ -776,7 +818,7 @@ services:
+           memory: 80M
+     restart: unless-stopped
+     ports:
+-      - ${POSTGRES_PORT}
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${POSTGRES_PORT}"
+     command: postgres -c shared_preload_libraries=pg_stat_statements
+     environment:
+       - POSTGRES_PASSWORD
+@@ -801,7 +843,7 @@ services:
+           memory: 20M
+     restart: unless-stopped
+     ports:
+-      - "${VALKEY_PORT}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${VALKEY_PORT}"
+     healthcheck:
+       test: ["CMD-SHELL", "valkey-cli ping"]
+       start_period: 5s
+@@ -836,8 +878,8 @@ services:
+       - ${OTEL_COLLECTOR_CONFIG}:/etc/otelcol-config.yml
+       - ${OTEL_COLLECTOR_CONFIG_EXTRAS}:/etc/otelcol-config-extras.yml
+     ports:
+-      - "${OTEL_COLLECTOR_PORT_GRPC}"
+-      - "${OTEL_COLLECTOR_PORT_HTTP}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${OTEL_COLLECTOR_PORT_GRPC}"
++      - "${DOCKER_BIND_IP:-127.0.0.1}::${OTEL_COLLECTOR_PORT_HTTP}"
+     logging: *logging
+     environment:
+       - AD_PROMETHEUS_PORT
+diff --git a/src/accounting/Consumer.cs b/src/accounting/Consumer.cs
+index a8921874..3a166289 100644
+--- a/src/accounting/Consumer.cs
++++ b/src/accounting/Consumer.cs
+@@ -8,6 +8,7 @@ using Npgsql;
+ using Oteldemo;
+ using Microsoft.EntityFrameworkCore;
+ using System.Diagnostics;
++using System.Text;
+ 
+ namespace Accounting;
+ 
+@@ -29,9 +30,13 @@ internal class DBContext : DbContext
+ internal class Consumer : BackgroundService
+ {
+     private static readonly string TopicName = Environment.GetEnvironmentVariable("KAFKA_TOPIC") ?? "orders";
++    private static readonly string DeadLetterTopicName =
++        Environment.GetEnvironmentVariable("KAFKA_TOPIC_DLQ") ?? $"{TopicName}.dlq";
++    private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(5);
+ 
+     private readonly ILogger _logger;
+     private readonly IConsumer<string, byte[]> _consumer;
++    private readonly IProducer<string, byte[]> _deadLetterProducer;
+     private readonly string? _dbConnectionString;
+     private static readonly ActivitySource MyActivitySource = new("Accounting.Consumer");
+ 
+@@ -45,6 +50,16 @@ internal class Consumer : BackgroundService
+         _consumer = BuildConsumer(servers);
+         _consumer.Subscribe(TopicName);
+ 
++        var deadLetterConfig = new ProducerConfig
++        {
++            BootstrapServers = servers,
++            ClientId = "accounting-dlq",
++            Acks = Acks.All,
++            EnableIdempotence = true
++        };
++        ApplySasl(deadLetterConfig);
++        _deadLetterProducer = new ProducerBuilder<string, byte[]>(deadLetterConfig).Build();
++
+         Log.KafkaConnecting(_logger, servers);
+ 
+         _dbConnectionString = Environment.GetEnvironmentVariable("DB_CONNECTION_STRING");
+@@ -60,9 +75,30 @@ internal class Consumer : BackgroundService
+             {
+                 try
+                 {
+-                    using var activity = MyActivitySource.StartActivity("order-consumed",  ActivityKind.Internal);
+                     var consumeResult = _consumer.Consume(stoppingToken);
+-                    ProcessMessage(consumeResult.Message);
++
++                    var parent = ExtractTraceContext(consumeResult.Message.Headers);
++                    Outcome outcome;
++                    using (MyActivitySource.StartActivity("order-consumed", ActivityKind.Consumer, parent))
++                    {
++                        outcome = ProcessMessage(consumeResult.Message);
++                    }
++
++                    if (outcome == Outcome.Retry)
++                    {
++                        // Rewinding and leaving the offset where it is means the order is
++                        // retried rather than lost while whatever failed recovers.
++                        _consumer.Seek(consumeResult.TopicPartitionOffset);
++                        await Task.Delay(RetryDelay, stoppingToken);
++                        continue;
++                    }
++
++                    if (outcome == Outcome.DeadLetter)
++                    {
++                        DeadLetter(consumeResult);
++                    }
++
++                    _consumer.StoreOffset(consumeResult);
+                 }
+                 catch (ConsumeException e)
+                 {
+@@ -76,11 +112,50 @@ internal class Consumer : BackgroundService
+         finally
+         {
+             Log.ConsumerClosing(_logger);
++            _deadLetterProducer.Flush(TimeSpan.FromSeconds(5));
+             _consumer.Close();
+         }
+     }
+ 
+-    private void ProcessMessage(Message<string, byte[]> message)
++    // Checkout injects the W3C trace context into the record headers, so consuming
++    // an order continues the trace that placed it instead of starting a new one.
++    private static ActivityContext ExtractTraceContext(Headers? headers)
++    {
++        if (headers is null)
++        {
++            return default;
++        }
++
++        return ActivityContext.TryParse(ReadHeader(headers, "traceparent"), ReadHeader(headers, "tracestate"),
++            isRemote: true, out var context)
++            ? context
++            : default;
++    }
++
++    private static string? ReadHeader(Headers headers, string key) =>
++        headers.TryGetLastBytes(key, out var value) ? Encoding.UTF8.GetString(value) : null;
++
++    // Records that cannot be parsed are moved aside so the partition keeps moving,
++    // while a failure that recovery can fix is retried instead of being dropped.
++    private void DeadLetter(ConsumeResult<string, byte[]> consumeResult)
++    {
++        var message = consumeResult.Message;
++        message.Headers ??= new Headers();
++        message.Headers.Add("demo.dlq.origin",
++            Encoding.UTF8.GetBytes($"{consumeResult.Topic}-{consumeResult.Partition.Value}@{consumeResult.Offset.Value}"));
++        message.Headers.Add("demo.dlq.consumer", Encoding.UTF8.GetBytes("accounting"));
++
++        _deadLetterProducer.Produce(DeadLetterTopicName, message,
++            report =>
++            {
++                if (report.Error.IsError)
++                {
++                    Log.DeadLetterFailed(_logger, report.Error.Reason);
++                }
++            });
++    }
++
++    private Outcome ProcessMessage(Message<string, byte[]> message)
+     {
+         try
+         {
+@@ -89,7 +164,7 @@ internal class Consumer : BackgroundService
+ 
+             if (_dbConnectionString == null)
+             {
+-                return;
++                return Outcome.Processed;
+             }
+ 
+             using var dbContext = new DBContext();
+@@ -128,34 +203,138 @@ internal class Consumer : BackgroundService
+             };
+             dbContext.Add(shipping);
+             dbContext.SaveChanges();
++            return Outcome.Processed;
+         }
+         catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
+         {
+             Log.DuplicateOrderSkipped(_logger);
++            return Outcome.Processed;
++        }
++        catch (Exception ex) when (IsTransient(ex))
++        {
++            Log.OrderRetryScheduled(_logger, ex);
++            return Outcome.Retry;
+         }
+         catch (Exception ex)
+         {
+-            Log.OrderParsingFailed(_logger, ex);
++            Log.OrderDeadLettered(_logger, ex, DeadLetterTopicName);
++            return Outcome.DeadLetter;
++        }
++    }
++
++    // Npgsql marks the failures that a reconnect or a restarted database can fix.
++    // EF Core wraps them twice on the way up -- in a DbUpdateException, then in
++    // the InvalidOperationException that recommends an execution strategy -- so
++    // the whole chain has to be walked, not just one level of it. Stopping only
++    // one level short sent a database outage to the dead letter topic.
++    private static bool IsTransient(Exception? ex)
++    {
++        for (; ex is not null; ex = ex.InnerException)
++        {
++            if (ex is NpgsqlException { IsTransient: true })
++            {
++                return true;
++            }
+         }
++
++        return false;
++    }
++
++    private enum Outcome
++    {
++        Processed,
++        Retry,
++        DeadLetter
+     }
+ 
+     private static IConsumer<string, byte[]> BuildConsumer(string servers)
+     {
++        // The defaults are the reliable configuration src/kafka/README.md describes.
++        // Each has an environment variable so the trade-off it settles can be
++        // reproduced without editing this file -- see src/kafka/PARAMETER-MAP-TESTS.md.
+         var conf = new ConsumerConfig
+         {
+             GroupId = "accounting",
++            ClientId = "accounting",
+             BootstrapServers = servers,
+             // https://github.com/confluentinc/confluent-kafka-dotnet/tree/07de95ed647af80a0db39ce6a8891a630423b952#basic-consumer-example
+-            AutoOffsetReset = AutoOffsetReset.Earliest,
+-            EnableAutoCommit = true
++            AutoOffsetReset = Enum.Parse<AutoOffsetReset>(
++                Environment.GetEnvironmentVariable("KAFKA_AUTO_OFFSET_RESET") ?? "Earliest", true),
++            EnableAutoCommit = true,
++            // Offsets are stored once an order has been processed, so the periodic auto
++            // commit can never acknowledge an order that was read but not yet persisted.
++            EnableAutoOffsetStore = false,
++            // Aborted and in-flight transactional writes stay invisible. Nothing in the
++            // demo produces transactionally today, and a read_committed consumer reads
++            // non-transactional records unchanged, so this costs nothing and stops a
++            // consumer from acting on a write that was never committed.
++            IsolationLevel = Enum.Parse<IsolationLevel>(
++                Environment.GetEnvironmentVariable("KAFKA_ISOLATION_LEVEL")?.Replace("_", "") ?? "ReadCommitted", true),
++            PartitionAssignmentStrategy = Enum.Parse<PartitionAssignmentStrategy>(
++                Environment.GetEnvironmentVariable("KAFKA_ASSIGNMENT_STRATEGY")?.Replace("-", "") ?? "CooperativeSticky", true),
++            // Opt-in static membership. A static member keeps its partitions across a
++            // restart, but it also does not leave the group on shutdown, so nothing
++            // consumes them until the session times out.
++            GroupInstanceId = Environment.GetEnvironmentVariable("KAFKA_GROUP_INSTANCE_ID"),
++            ClientRack = Environment.GetEnvironmentVariable("KAFKA_CLIENT_RACK")
+         };
++        // The two liveness clocks of chapter 4, overridable for the rebalance drills.
++        if (Environment.GetEnvironmentVariable("KAFKA_MAX_POLL_INTERVAL_MS") is { } pollInterval)
++        {
++            conf.MaxPollIntervalMs = int.Parse(pollInterval);
++        }
++        if (Environment.GetEnvironmentVariable("KAFKA_SESSION_TIMEOUT_MS") is { } sessionTimeout)
++        {
++            conf.SessionTimeoutMs = int.Parse(sessionTimeout);
++        }
++        if (Environment.GetEnvironmentVariable("KAFKA_HEARTBEAT_INTERVAL_MS") is { } heartbeat)
++        {
++            conf.HeartbeatIntervalMs = int.Parse(heartbeat);
++        }
++
++        ApplySasl(conf);
+ 
+         return new ConsumerBuilder<string, byte[]>(conf)
+             .Build();
+     }
+ 
++    // Authentication when the environment asks for it, and nothing when it does not.
++    //
++    // The demo's default listener is PLAINTEXT with no authorizer, so every client is
++    // the same anonymous principal and may do anything; compose.kafka-secure.yaml
++    // turns on SASL and an authorizer, and this is the client half of it. librdkafka
++    // implements the SCRAM mechanisms itself, so naming one here is all that is
++    // needed -- unlike the Go client, which has no SCRAM implementation to name.
++    private static void ApplySasl(ClientConfig config)
++    {
++        var mechanism = Environment.GetEnvironmentVariable("KAFKA_SASL_MECHANISM");
++        if (string.IsNullOrEmpty(mechanism))
++        {
++            return;
++        }
++
++        config.SaslMechanism = mechanism.ToUpperInvariant() switch
++        {
++            "PLAIN" => SaslMechanism.Plain,
++            "SCRAM-SHA-256" => SaslMechanism.ScramSha256,
++            "SCRAM-SHA-512" => SaslMechanism.ScramSha512,
++            _ => throw new InvalidOperationException(
++                $"Unsupported KAFKA_SASL_MECHANISM '{mechanism}'.")
++        };
++        config.SaslUsername = Environment.GetEnvironmentVariable("KAFKA_SASL_USERNAME");
++        config.SaslPassword = Environment.GetEnvironmentVariable("KAFKA_SASL_PASSWORD");
++        // Encryption is a separate decision from authentication: without TLS these
++        // credentials cross the network in the clear.
++        config.SecurityProtocol =
++            string.Equals(Environment.GetEnvironmentVariable("KAFKA_TLS_ENABLED"), "true",
++                StringComparison.OrdinalIgnoreCase)
++                ? SecurityProtocol.SaslSsl
++                : SecurityProtocol.SaslPlaintext;
++    }
++
+     public override void Dispose()
+     {
++        _deadLetterProducer?.Dispose();
+         _consumer?.Dispose();
+         base.Dispose();
+     }
+diff --git a/src/accounting/Log.cs b/src/accounting/Log.cs
+index 5202fa96..3d2c5e96 100644
+--- a/src/accounting/Log.cs
++++ b/src/accounting/Log.cs
+@@ -43,5 +43,23 @@ namespace Accounting
+             EventName = "accounting.order.parsing_failed",
+             Message = "Order parsing failed:")]
+         public static partial void OrderParsingFailed(ILogger logger, Exception exception);
++
++        [LoggerMessage(
++            Level = LogLevel.Warning,
++            EventName = "accounting.order.retry_scheduled",
++            Message = "Order could not be persisted for a reason that may recover, retrying it:")]
++        public static partial void OrderRetryScheduled(ILogger logger, Exception exception);
++
++        [LoggerMessage(
++            Level = LogLevel.Error,
++            EventName = "accounting.order.dead_lettered",
++            Message = "Order cannot be processed, moving it to {topic}:")]
++        public static partial void OrderDeadLettered(ILogger logger, Exception exception, string topic);
++
++        [LoggerMessage(
++            Level = LogLevel.Error,
++            EventName = "accounting.dlq.publish_failed",
++            Message = "Failed to publish to the dead letter topic: {reason}")]
++        public static partial void DeadLetterFailed(ILogger logger, string reason);
+     }
+ }
+diff --git a/src/checkout/kafka/producer.go b/src/checkout/kafka/producer.go
+index 4f99d359..e4e65067 100644
+--- a/src/checkout/kafka/producer.go
++++ b/src/checkout/kafka/producer.go
+@@ -6,20 +6,23 @@ import (
+ 	"fmt"
+ 	"log/slog"
+ 	"os"
++	"strconv"
++	"time"
+ 
+ 	"github.com/IBM/sarama"
+ )
+ 
+ var (
+-	Topic           = getTopic()
++	Topic           = envOr("KAFKA_TOPIC", "orders")
++	DeadLetterTopic = envOr("KAFKA_TOPIC_DLQ", Topic+".dlq")
+ 	ProtocolVersion = sarama.V3_0_0_0
+ )
+ 
+-func getTopic() string {
+-	if topic := os.Getenv("KAFKA_TOPIC"); topic != "" {
+-		return topic
++func envOr(name, fallback string) string {
++	if value := os.Getenv(name); value != "" {
++		return value
+ 	}
+-	return "orders"
++	return fallback
+ }
+ 
+ type saramaLogger struct {
+@@ -36,34 +39,96 @@ func (l *saramaLogger) Print(v ...interface{}) {
+ 	l.logger.Info(fmt.Sprint(v...))
+ }
+ 
++// applyDurability reads the four settings chapter 3 of Kafka: The Definitive Guide
++// asks you to change and measure. The defaults are the durable configuration
++// src/kafka/README.md describes; the environment variables exist so the trade-offs
++// can be reproduced without editing this file. See src/kafka/PARAMETER-MAP-TESTS.md.
++func applyDurability(c *sarama.Config) error {
++	switch acks := envOr("KAFKA_PRODUCER_ACKS", "all"); acks {
++	case "all", "-1":
++		c.Producer.RequiredAcks = sarama.WaitForAll
++	case "1":
++		c.Producer.RequiredAcks = sarama.WaitForLocal
++	case "0":
++		c.Producer.RequiredAcks = sarama.NoResponse
++	default:
++		return fmt.Errorf("KAFKA_PRODUCER_ACKS must be all, 1 or 0, got %q", acks)
++	}
++
++	idempotent, err := strconv.ParseBool(envOr("KAFKA_PRODUCER_IDEMPOTENCE", "true"))
++	if err != nil {
++		return fmt.Errorf("KAFKA_PRODUCER_IDEMPOTENCE: %w", err)
++	}
++	c.Producer.Idempotent = idempotent
++
++	// Kafka allows up to five in-flight requests alongside idempotence; Sarama
++	// assigns sequence numbers only at one, and rejects the config otherwise.
++	if idempotent {
++		c.Net.MaxOpenRequests = 1
++	} else {
++		c.Net.MaxOpenRequests = 5
++	}
++
++	linger, err := time.ParseDuration(envOr("KAFKA_PRODUCER_LINGER", "0s"))
++	if err != nil {
++		return fmt.Errorf("KAFKA_PRODUCER_LINGER: %w", err)
++	}
++	c.Producer.Flush.Frequency = linger
++
++	batchBytes, err := strconv.Atoi(envOr("KAFKA_PRODUCER_BATCH_BYTES", "0"))
++	if err != nil {
++		return fmt.Errorf("KAFKA_PRODUCER_BATCH_BYTES: %w", err)
++	}
++	c.Producer.Flush.Bytes = batchBytes
++
++	return nil
++}
++
++// CreateKafkaProducer retries because an idempotent producer needs an ID from
++// the transaction coordinator, which is not ready the moment a broker starts
++// accepting connections.
+ func CreateKafkaProducer(brokers []string, logger *slog.Logger) (sarama.AsyncProducer, error) {
++	var producer sarama.AsyncProducer
++
++	err := retry("Producer creation", logger, func() error {
++		var err error
++		producer, err = createKafkaProducer(brokers, logger)
++		return err
++	})
++	if err != nil {
++		return nil, err
++	}
++
++	return producer, nil
++}
++
++func createKafkaProducer(brokers []string, logger *slog.Logger) (sarama.AsyncProducer, error) {
+ 	// Set the logger for sarama to use.
+ 	sarama.Logger = &saramaLogger{logger: logger}
+ 
+ 	saramaConfig := sarama.NewConfig()
++	saramaConfig.Version = ProtocolVersion
++	saramaConfig.ClientID = "checkout"
++
++	// So we can know the partition and offset of messages, and report send failures.
+ 	saramaConfig.Producer.Return.Successes = true
+ 	saramaConfig.Producer.Return.Errors = true
+ 
+-	// Sarama has an issue in a single broker kafka if the kafka broker is restarted.
+-	// This setting is to prevent that issue from manifesting itself, but may swallow failed messages.
+-	saramaConfig.Producer.RequiredAcks = sarama.NoResponse
+-
+-	saramaConfig.Version = ProtocolVersion
++	saramaConfig.Producer.Retry.Max = 10
++	saramaConfig.Producer.Retry.Backoff = 100 * time.Millisecond
++	saramaConfig.Producer.Timeout = 10 * time.Second
+ 
+-	// So we can know the partition and offset of messages.
+-	saramaConfig.Producer.Return.Successes = true
++	saramaConfig.Producer.Compression = sarama.CompressionSnappy
+ 
+-	producer, err := sarama.NewAsyncProducer(brokers, saramaConfig)
+-	if err != nil {
++	if err := applyDurability(saramaConfig); err != nil {
+ 		return nil, err
+ 	}
+ 
+-	// We will log to STDOUT if we're not able to produce messages.
+-	go func() {
+-		for err := range producer.Errors() {
+-			logger.Error(fmt.Sprintf("Failed to write message: %+v", err))
++	if err := applySASL(saramaConfig); err != nil {
++		return nil, err
++	}
+ 
+-		}
+-	}()
+-	return producer, nil
++	// Callers read Errors() themselves to report the failure on the span that
++	// produced the record. Draining it here as well would race them for it.
++	return sarama.NewAsyncProducer(brokers, saramaConfig)
+ }
+diff --git a/src/checkout/main.go b/src/checkout/main.go
+index 7312c127..2601cf45 100644
+--- a/src/checkout/main.go
++++ b/src/checkout/main.go
+@@ -14,6 +14,7 @@ import (
+ 	"os"
+ 	"os/signal"
+ 	"strconv"
++	"strings"
+ 	"sync"
+ 	"syscall"
+ 	"time"
+@@ -246,9 +247,20 @@ func main() {
+ 	svc.kafkaBrokerSvcAddr = os.Getenv("KAFKA_ADDR")
+ 
+ 	if svc.kafkaBrokerSvcAddr != "" {
+-		svc.KafkaProducerClient, err = kafka.CreateKafkaProducer([]string{svc.kafkaBrokerSvcAddr}, logger)
++		brokers := parseBrokerList(svc.kafkaBrokerSvcAddr)
++
++		// Exiting lets the orchestrator restart us. Carrying on would leave every
++		// order silently skipping Kafka for the lifetime of the process: without
++		// the topic there is nothing to publish to, and broker auto-creation is off.
++		if err := kafka.EnsureTopics(brokers, kafka.TopicSpecFromEnv(), logger, kafka.Topic, kafka.DeadLetterTopic); err != nil {
++			logger.Error(fmt.Sprintf("Cannot provision the Kafka topics on %s: %v", svc.kafkaBrokerSvcAddr, err))
++			os.Exit(1)
++		}
++
++		svc.KafkaProducerClient, err = kafka.CreateKafkaProducer(brokers, logger)
+ 		if err != nil {
+-			logger.Error(err.Error())
++			logger.Error(fmt.Sprintf("Cannot reach Kafka at %s: %v", svc.kafkaBrokerSvcAddr, err))
++			os.Exit(1)
+ 		}
+ 	}
+ 
+@@ -287,6 +299,24 @@ func main() {
+ 	logger.Info("Checkout gRPC server stopped")
+ }
+ 
++// parseBrokerList splits KAFKA_ADDR into the individual addresses sarama expects.
++//
++// KAFKA_ADDR follows the bootstrap.servers convention and holds a comma-separated
++// list once compose.kafka-cluster.yaml is in use. Passing that string through as a
++// single element made every connection fail with "too many colons in address", which
++// no retry could recover from, so checkout crash-looped for as long as the cluster
++// overlay was up. The Kotlin consumers never hit it: their client splits the list
++// itself.
++func parseBrokerList(addr string) []string {
++	brokers := make([]string, 0, 1)
++	for _, broker := range strings.Split(addr, ",") {
++		if broker = strings.TrimSpace(broker); broker != "" {
++			brokers = append(brokers, broker)
++		}
++	}
++	return brokers
++}
++
+ func mustMapEnv(target *string, envKey string) {
+ 	v := os.Getenv(envKey)
+ 	if v == "" {
+@@ -474,6 +504,19 @@ func mustCreateClient(svcAddr string) *grpc.ClientConn {
+ 	return c
+ }
+ 
++// errorBody reads what a service said along with a non-200, so the failure names a
++// cause instead of only a number. Discarding it is why a 400 from shipping's JSON
++// deserializer -- which says exactly which field it could not read -- reached
++// operators as a bare "expected 200, got 400" and sent them hunting the wrong service.
++// Bounded, because an error path must not pull an unbounded body into memory.
++func errorBody(resp *http.Response) string {
++	body, err := io.ReadAll(io.LimitReader(resp.Body, 2048))
++	if err != nil || len(body) == 0 {
++		return ""
++	}
++	return ": " + strings.TrimSpace(string(body))
++}
++
+ func (cs *checkout) quoteShipping(ctx context.Context, address *pb.Address, items []*pb.CartItem) (*pb.Money, error) {
+ 	quotePayload, err := json.Marshal(map[string]interface{}{
+ 		"address": address,
+@@ -495,7 +538,7 @@ func (cs *checkout) quoteShipping(ctx context.Context, address *pb.Address, item
+ 	defer resp.Body.Close()
+ 
+ 	if resp.StatusCode != http.StatusOK {
+-		return nil, fmt.Errorf("failed POST to email service: expected 200, got %d", resp.StatusCode)
++		return nil, fmt.Errorf("shipping service rejected the quote request: got %d%s", resp.StatusCode, errorBody(resp))
+ 	}
+ 
+ 	shippingQuoteBytes, err := io.ReadAll(resp.Body)
+@@ -601,7 +644,7 @@ func (cs *checkout) sendOrderConfirmation(ctx context.Context, email string, ord
+ 	defer resp.Body.Close()
+ 
+ 	if resp.StatusCode != http.StatusOK {
+-		return fmt.Errorf("failed POST to email service: expected 200, got %d", resp.StatusCode)
++		return fmt.Errorf("email service rejected the confirmation: got %d%s", resp.StatusCode, errorBody(resp))
+ 	}
+ 
+ 	return err
+@@ -628,7 +671,7 @@ func (cs *checkout) shipOrder(ctx context.Context, address *pb.Address, items []
+ 	defer resp.Body.Close()
+ 
+ 	if resp.StatusCode != http.StatusOK {
+-		return "", fmt.Errorf("failed POST to email service: expected 200, got %d", resp.StatusCode)
++		return "", fmt.Errorf("shipping service rejected the ship order: got %d%s", resp.StatusCode, errorBody(resp))
+ 	}
+ 
+ 	trackingRespBytes, err := io.ReadAll(resp.Body)
+@@ -650,6 +693,11 @@ func (cs *checkout) shipOrder(ctx context.Context, address *pb.Address, items []
+ }
+ 
+ func (cs *checkout) sendToPostProcessor(ctx context.Context, result *pb.OrderResult) {
++	if cs.KafkaProducerClient == nil {
++		logger.Error("Kafka producer is unavailable, order was not sent for post processing")
++		return
++	}
++
+ 	message, err := proto.Marshal(result)
+ 	if err != nil {
+ 		logger.Error(fmt.Sprintf("Failed to marshal message to protobuf: %+v", err))
+@@ -658,6 +706,7 @@ func (cs *checkout) sendToPostProcessor(ctx context.Context, result *pb.OrderRes
+ 
+ 	msg := sarama.ProducerMessage{
+ 		Topic: kafka.Topic,
++		Key:   sarama.StringEncoder(result.OrderId),
+ 		Value: sarama.ByteEncoder(message),
+ 	}
+ 
+@@ -708,7 +757,11 @@ func (cs *checkout) sendToPostProcessor(ctx context.Context, result *pb.OrderRes
+ 		for range ffValue {
+ 			go func(msg sarama.ProducerMessage) {
+ 				cs.KafkaProducerClient.Input() <- &msg
+-				<-cs.KafkaProducerClient.Successes()
++				select {
++				case <-cs.KafkaProducerClient.Successes():
++				case err := <-cs.KafkaProducerClient.Errors():
++					logger.Error(fmt.Sprintf("Failed to write message: %v", err.Err))
++				}
+ 			}(msg)
+ 		}
+ 		logger.Info(fmt.Sprintf("Done with #%d messages for overload simulation.", ffValue))
+diff --git a/src/fraud-detection/build.gradle.kts b/src/fraud-detection/build.gradle.kts
+index fa78f723..e03ff4fe 100644
+--- a/src/fraud-detection/build.gradle.kts
++++ b/src/fraud-detection/build.gradle.kts
+@@ -47,6 +47,13 @@ dependencies {
+     implementation("io.opentelemetry:opentelemetry-extension-annotations:1.18.0")
+     implementation("org.apache.logging.log4j:log4j-core:2.26.1")
+     implementation("org.slf4j:slf4j-api:2.0.18")
++    // The bridge between the two above. The Kafka client logs through SLF4J, and with
++    // no provider on the classpath SLF4J 2.x falls back to a NOP logger -- so without
++    // this every Kafka client line, including the ConsumerConfig dump and the whole
++    // rebalance narration, is silently discarded. This service's own logging never
++    // needed it, because main.kt uses the log4j2 API directly, which is why the gap
++    // was easy to miss.
++    implementation("org.apache.logging.log4j:log4j-slf4j2-impl:2.26.1")
+     implementation("com.google.protobuf:protobuf-kotlin:${protobufVersion}")
+     implementation("dev.openfeature:sdk:1.21.0")
+     implementation("dev.openfeature.contrib.providers:flagd:0.14.0")
+diff --git a/src/fraud-detection/src/main/kotlin/frauddetection/main.kt b/src/fraud-detection/src/main/kotlin/frauddetection/main.kt
+index 3d8e72fe..1a0e29a3 100644
+--- a/src/fraud-detection/src/main/kotlin/frauddetection/main.kt
++++ b/src/fraud-detection/src/main/kotlin/frauddetection/main.kt
+@@ -5,14 +5,28 @@
+ 
+ package frauddetection
+ 
++import com.google.protobuf.InvalidProtocolBufferException
+ import org.apache.kafka.clients.consumer.ConsumerConfig.*
++import org.apache.kafka.clients.consumer.ConsumerRebalanceListener
++import org.apache.kafka.clients.consumer.ConsumerRecord
++import org.apache.kafka.clients.consumer.CooperativeStickyAssignor
+ import org.apache.kafka.clients.consumer.KafkaConsumer
++import org.apache.kafka.clients.consumer.RangeAssignor
++import org.apache.kafka.clients.consumer.RoundRobinAssignor
++import org.apache.kafka.clients.consumer.StickyAssignor
++import org.apache.kafka.clients.producer.KafkaProducer
++import org.apache.kafka.clients.producer.ProducerConfig
++import org.apache.kafka.clients.producer.ProducerRecord
++import org.apache.kafka.common.TopicPartition
++import org.apache.kafka.common.errors.WakeupException
+ import org.apache.kafka.common.serialization.ByteArrayDeserializer
++import org.apache.kafka.common.serialization.ByteArraySerializer
+ import org.apache.kafka.common.serialization.StringDeserializer
++import org.apache.kafka.common.serialization.StringSerializer
+ import org.apache.logging.log4j.LogManager
+ import org.apache.logging.log4j.Logger
+ import oteldemo.Demo.*
+-import java.time.Duration.ofMillis
++import java.time.Duration.ofSeconds
+ import java.util.*
+ import kotlin.system.exitProcess
+ import dev.openfeature.contrib.providers.flagd.FlagdOptions
+@@ -24,6 +38,7 @@ import dev.openfeature.sdk.Value
+ import dev.openfeature.sdk.OpenFeatureAPI
+ 
+ val topic: String = System.getenv("KAFKA_TOPIC") ?: "orders"
++val deadLetterTopic: String = System.getenv("KAFKA_TOPIC_DLQ") ?: "$topic.dlq"
+ const val groupID = "fraud-detection"
+ 
+ private val logger: Logger = LogManager.getLogger(groupID)
+@@ -39,42 +54,146 @@ fun main() {
+     props[KEY_DESERIALIZER_CLASS_CONFIG] = StringDeserializer::class.java.name
+     props[VALUE_DESERIALIZER_CLASS_CONFIG] = ByteArrayDeserializer::class.java.name
+     props[GROUP_ID_CONFIG] = groupID
++    props[CLIENT_ID_CONFIG] = groupID
++    // The defaults below are the reliable configuration src/kafka/README.md
++    // describes. Each has an environment variable so the trade-off it settles can
++    // be reproduced without editing this file -- see src/kafka/PARAMETER-MAP-TESTS.md.
++    //
+     // Read from the start of the topic so a freshly-joined consumer group still
+     // processes orders produced before it finished joining, matching the
+     // accounting consumer's behaviour. Without this the Kafka default of
+     // "latest" silently drops those orders, so fraud-detection may emit no
+     // telemetry on a quiet/cold start.
+-    props[AUTO_OFFSET_RESET_CONFIG] = "earliest"
++    props[AUTO_OFFSET_RESET_CONFIG] = System.getenv("KAFKA_AUTO_OFFSET_RESET") ?: "earliest"
++    // Offsets are committed once a batch has been processed, so a crash replays the
++    // batch instead of skipping orders the consumer read but never handled.
++    props[ENABLE_AUTO_COMMIT_CONFIG] = false
++    // Aborted and in-flight transactional writes stay invisible. Nothing in the demo
++    // produces transactionally today, and a read_committed consumer reads
++    // non-transactional records unchanged, so this costs nothing and stops a consumer
++    // from acting on a write that was never committed.
++    props[ISOLATION_LEVEL_CONFIG] = System.getenv("KAFKA_ISOLATION_LEVEL") ?: "read_committed"
++    // 'kafkaQueueProblems' sleeps one second per record, so a full batch has to stay
++    // well below max.poll.interval.ms or the group evicts this consumer mid-batch.
++    props[MAX_POLL_RECORDS_CONFIG] = (System.getenv("KAFKA_MAX_POLL_RECORDS") ?: "50").toInt()
++    props[PARTITION_ASSIGNMENT_STRATEGY_CONFIG] =
++        when (val strategy = System.getenv("KAFKA_ASSIGNMENT_STRATEGY") ?: "cooperative-sticky") {
++            "cooperative-sticky" -> CooperativeStickyAssignor::class.java.name
++            "range" -> RangeAssignor::class.java.name
++            "roundrobin" -> RoundRobinAssignor::class.java.name
++            "sticky" -> StickyAssignor::class.java.name
++            else -> throw IllegalArgumentException("KAFKA_ASSIGNMENT_STRATEGY: unknown strategy $strategy")
++        }
++    // The two liveness clocks of chapter 4: how long a poll loop may take, and how
++    // long the group waits for heartbeats before declaring the process dead.
++    System.getenv("KAFKA_MAX_POLL_INTERVAL_MS")?.let { props[MAX_POLL_INTERVAL_MS_CONFIG] = it.toInt() }
++    System.getenv("KAFKA_SESSION_TIMEOUT_MS")?.let { props[SESSION_TIMEOUT_MS_CONFIG] = it.toInt() }
++    System.getenv("KAFKA_HEARTBEAT_INTERVAL_MS")?.let { props[HEARTBEAT_INTERVAL_MS_CONFIG] = it.toInt() }
++    // Opt-in static membership. A static member keeps its partitions across a
++    // restart, but it also does not leave the group on shutdown, so nothing
++    // consumes them until the session times out.
++    System.getenv("KAFKA_GROUP_INSTANCE_ID")?.let { props[GROUP_INSTANCE_ID_CONFIG] = it }
++    System.getenv("KAFKA_CLIENT_RACK")?.let { props[CLIENT_RACK_CONFIG] = it }
+     val bootstrapServers = System.getenv("KAFKA_ADDR")
+     if (bootstrapServers == null) {
+         println("KAFKA_ADDR is not supplied")
+         exitProcess(1)
+     }
+     props[BOOTSTRAP_SERVERS_CONFIG] = bootstrapServers
+-    val consumer = KafkaConsumer<String, ByteArray>(props).apply {
+-        subscribe(listOf(topic))
+-    }
++    applySasl(props)
++    val consumer = KafkaConsumer<String, ByteArray>(props)
++    val deadLetterProducer = KafkaProducer<String, ByteArray>(Properties().apply {
++        this[ProducerConfig.BOOTSTRAP_SERVERS_CONFIG] = bootstrapServers
++        this[ProducerConfig.CLIENT_ID_CONFIG] = "$groupID-dlq"
++        this[ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG] = StringSerializer::class.java.name
++        this[ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG] = ByteArraySerializer::class.java.name
++        this[ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG] = true
++        this[ProducerConfig.ACKS_CONFIG] = "all"
++        applySasl(this)
++    })
++
++    val mainThread = Thread.currentThread()
++    Runtime.getRuntime().addShutdownHook(Thread {
++        consumer.wakeup()
++        mainThread.join()
++    })
++
++    consumer.subscribe(listOf(topic), object : ConsumerRebalanceListener {
++        override fun onPartitionsAssigned(partitions: Collection<TopicPartition>) {}
++
++        override fun onPartitionsRevoked(partitions: Collection<TopicPartition>) {
++            consumer.commitSync()
++        }
++
++        // Under cooperative rebalancing these partitions already belong to another
++        // consumer, so committing here would overwrite offsets the new owner reported.
++        override fun onPartitionsLost(partitions: Collection<TopicPartition>) {
++            logger.warn("Lost partitions without revocation: $partitions")
++        }
++    })
+ 
+     var totalCount = 0L
+ 
+-    consumer.use {
++    try {
+         while (true) {
+-            totalCount = consumer
+-                .poll(ofMillis(100))
++            // A long timeout costs nothing on a quiet topic: the broker returns as
++            // soon as orders arrive, and the shutdown hook wakes the poll anyway.
++            // A short one just spins the client and the broker for empty fetches.
++            val records = consumer.poll(ofSeconds(1))
++            totalCount = records
+                 .fold(totalCount) { accumulator, record ->
+-                    val newCount = accumulator + 1
+                     if (getFeatureFlagValue("kafkaQueueProblems") > 0) {
+                         logger.info("FeatureFlag 'kafkaQueueProblems' is enabled, sleeping 1 second")
+                         Thread.sleep(1000)
+                     }
+-                    val orders = OrderResult.parseFrom(record.value())
++                    val orders = try {
++                        OrderResult.parseFrom(record.value())
++                    } catch (e: InvalidProtocolBufferException) {
++                        // Nothing about this record will parse on a later attempt, so move it
++                        // aside for inspection and let the partition keep moving.
++                        logger.error(
++                            "Moving ${record.topic()}-${record.partition()}@${record.offset()} to " +
++                                "$deadLetterTopic, it does not contain an OrderResult",
++                            e
++                        )
++                        deadLetterProducer.send(deadLetterRecord(record))
++                        return@fold accumulator
++                    }
++                    val newCount = accumulator + 1
+                     logger.info("Consumed record with orderId: ${orders.orderId}, and updated total count to: $newCount")
+                     newCount
+                 }
++            if (!records.isEmpty) {
++                consumer.commitAsync { offsets, exception ->
++                    if (exception != null) {
++                        logger.error("Commit failed for offsets $offsets", exception)
++                    }
++                }
++            }
++        }
++    } catch (e: WakeupException) {
++        logger.info("Shutdown requested, closing consumer")
++    } finally {
++        try {
++            consumer.commitSync()
++        } finally {
++            deadLetterProducer.close()
++            consumer.close()
+         }
+     }
+ }
+ 
++private fun deadLetterRecord(record: ConsumerRecord<String, ByteArray>): ProducerRecord<String, ByteArray> {
++    val dead = ProducerRecord(deadLetterTopic, record.key(), record.value())
++    record.headers().forEach { dead.headers().add(it) }
++    dead.headers().add(
++        "demo.dlq.origin",
++        "${record.topic()}-${record.partition()}@${record.offset()}".toByteArray()
++    )
++    dead.headers().add("demo.dlq.consumer", groupID.toByteArray())
++    return dead
++}
++
+ /**
+ * Retrieves the status of a feature flag from the Feature Flag service.
+ *
+@@ -92,3 +211,38 @@ fun getFeatureFlagValue(ff: String): Int {
+     val intValue = client.getIntegerValue(ff, 0)
+     return intValue
+ }
++
++/**
++ * Authentication when the environment asks for it, and nothing when it does not.
++ *
++ * The demo's default listener is PLAINTEXT with no authorizer, so every client is the
++ * same anonymous principal and may do anything; compose.kafka-secure.yaml turns on
++ * SASL and an authorizer, and this is the client half of it.
++ *
++ * The Java client implements the SCRAM mechanisms itself, so naming one is enough --
++ * unlike the Go client, which ships no SCRAM implementation at all.
++ */
++private fun applySasl(props: Properties) {
++    val mechanism = System.getenv("KAFKA_SASL_MECHANISM") ?: return
++    val username = System.getenv("KAFKA_SASL_USERNAME") ?: ""
++    val password = System.getenv("KAFKA_SASL_PASSWORD") ?: ""
++
++    props["sasl.mechanism"] = mechanism
++    // sasl.jaas.config rather than a JAAS file: one property per client, no global
++    // java.security.auth.login.config for every consumer in the process to share.
++    val loginModule = if (mechanism.uppercase() == "PLAIN") {
++        "org.apache.kafka.common.security.plain.PlainLoginModule"
++    } else {
++        "org.apache.kafka.common.security.scram.ScramLoginModule"
++    }
++    props["sasl.jaas.config"] =
++        "$loginModule required username=\"$username\" password=\"$password\";"
++    // Encryption is a separate decision from authentication: without TLS these
++    // credentials cross the network in the clear.
++    props["security.protocol"] =
++        if (System.getenv("KAFKA_TLS_ENABLED").equals("true", ignoreCase = true)) {
++            "SASL_SSL"
++        } else {
++            "SASL_PLAINTEXT"
++        }
++}
+diff --git a/src/fraud-detection/src/main/resources/log4j2.xml b/src/fraud-detection/src/main/resources/log4j2.xml
+index db5cb39e..d7769ea2 100644
+--- a/src/fraud-detection/src/main/resources/log4j2.xml
++++ b/src/fraud-detection/src/main/resources/log4j2.xml
+@@ -11,6 +11,13 @@ SPDX-License-Identifier: Apache-2.0
+         </Console>
+     </Appenders>
+     <Loggers>
++        <!-- The Kafka client is chatty at INFO: it dumps every consumer and producer
++             config at startup and narrates each rebalance. That is what several of the
++             exercises want to read, and what nobody wants in the demo's normal output,
++             so it is off by default and switched on for a run with
++             KAFKA_CLIENT_LOG_LEVEL=info. (No double hyphen may appear in an XML
++             comment, so see PARAMETER-MAP-TESTS.md for the full command.) -->
++        <Logger name="org.apache.kafka" level="${env:KAFKA_CLIENT_LOG_LEVEL:-warn}"/>
+         <Root level="INFO">
+             <AppenderRef ref="STDOUT"/>
+         </Root>
+diff --git a/src/grafana/provisioning/datasources/default.yaml b/src/grafana/provisioning/datasources/default.yaml
+index b8d65e4c..c13041b5 100644
+--- a/src/grafana/provisioning/datasources/default.yaml
++++ b/src/grafana/provisioning/datasources/default.yaml
+@@ -18,10 +18,12 @@ datasources:
+         - datasourceUid: webstore-traces
+           name: trace_id
+ 
+-        - url: http://localhost:8080/jaeger/ui/trace/$${__value.raw}
++        # ${ENVOY_PORT} is interpolated by Grafana from the container's environment;
++        # $$ escapes the dollar that belongs to Grafana's own template syntax.
++        - url: http://localhost:${ENVOY_PORT}/jaeger/ui/trace/$${__value.raw}
+           name: trace_id
+           urlDisplayLabel: View in Jaeger UI
+ 
+-        - url: http://localhost:8080/grafana/d/W2gX2zHVk/demo-dashboard?orgId=1&var-service=All&var-traceId=$${__value.raw}
++        - url: http://localhost:${ENVOY_PORT}/grafana/d/W2gX2zHVk/demo-dashboard?orgId=1&var-service=All&var-traceId=$${__value.raw}
+           name: trace_id
+           urlDisplayLabel: View in Logs (OpenSearch)
+diff --git a/src/kafka/Dockerfile b/src/kafka/Dockerfile
+index f6329c11..7d192156 100644
+--- a/src/kafka/Dockerfile
++++ b/src/kafka/Dockerfile
+@@ -7,6 +7,11 @@ FROM apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aec
+ USER root
+ ARG OTEL_JAVA_AGENT_VERSION
+ 
++# Create the log directory in the image so that a named volume mounted here inherits
++# appuser ownership. Docker seeds an empty volume from the image path; without this the
++# volume is created root-owned and the broker cannot write its meta.properties.
++RUN mkdir -p /tmp/kafka-logs && chown appuser:appuser /tmp/kafka-logs
++
+ USER appuser
+ 
+ ADD --chown=appuser:appuser https://github.com/open-telemetry/opentelemetry-java-instrumentation/releases/download/v$OTEL_JAVA_AGENT_VERSION/opentelemetry-javaagent.jar /tmp/opentelemetry-javaagent.jar
+@@ -19,8 +24,14 @@ ENV KAFKA_NODE_ID=1
+ ENV KAFKA_METADATA_LOG_SEGMENT_MS=15000
+ ENV KAFKA_METADATA_MAX_RETENTION_MS=60000
+ ENV KAFKA_METADATA_LOG_MAX_RECORD_BYTES_BETWEEN_SNAPSHOTS=2800
+-ENV KAFKA_AUTO_CREATE_TOPICS_ENABLE=true
++ENV KAFKA_AUTO_CREATE_TOPICS_ENABLE=false
++ENV KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE=false
++ENV KAFKA_DEFAULT_REPLICATION_FACTOR=1
++ENV KAFKA_MIN_INSYNC_REPLICAS=1
+ ENV KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1
+ ENV KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1
++ENV KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1
++ENV KAFKA_REPLICA_SELECTOR_CLASS=org.apache.kafka.common.replica.RackAwareReplicaSelector
++ENV KAFKA_BROKER_RACK=zone-a
+ ENV KAFKA_OPTS="-javaagent:/tmp/opentelemetry-javaagent.jar -Dotel.jmx.target.system=kafka-broker"
+ ENV CLUSTER_ID=ckjPoprWQzOf0-FuNkGfFQ

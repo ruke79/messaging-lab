@@ -1,0 +1,52 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# The observability half of compose.dir-mounts.yaml: replaces the single-file
+# bind mounts that jaeger, grafana and prometheus use, for hosts that can mount a
+# directory but fail on an individual file.
+#
+# It is a separate file because the collector's command differs between the two
+# profiles -- with observability there is a fourth config to name -- so one file
+# cannot serve both without being wrong in one of them.
+#
+# Load it after compose.dir-mounts.yaml and after compose.observability.yaml:
+#   docker compose -f compose.yaml -f compose.full.yaml -f compose.observability.yaml \
+#     -f compose.dir-mounts.yaml -f compose.dir-mounts-observability.yaml \
+#     -f compose.extras.yaml up -d
+#
+# or with the start script:
+#   COMPOSE_FILES="-f compose.yaml -f compose.full.yaml -f compose.observability.yaml \
+#     -f compose.dir-mounts.yaml -f compose.dir-mounts-observability.yaml -f compose.extras.yaml" \
+#     ./test/demo-up.sh
+#
+# Nothing about what the services read changes. Each directory holds only the
+# files that service is given, and every path a service names stays where it was:
+#   src/jaeger      config.yml, ui-config.json  both already read from /etc/jaeger
+#   src/grafana     grafana.ini, provisioning/  provisioning was a directory mount already
+#   src/prometheus  prometheus-config.yaml      named by --config.file, unchanged
+#
+# See src/kafka/README.en.md, "When the host cannot bind-mount a file".
+
+services:
+  jaeger:
+    volumes: !override
+      - ./src/jaeger:/etc/jaeger:ro
+
+  grafana:
+    volumes: !override
+      - ./src/grafana:/etc/grafana
+
+  prometheus:
+    volumes: !override
+      - ./src/prometheus:/etc/prometheus:ro
+
+  # Restores the observability config that compose.dir-mounts.yaml drops: that
+  # file writes the command for a run without this layer, so the fourth config
+  # has to be put back here.
+  otel-collector:
+    command: !override
+      - "--config=/etc/otelcol/otelcol-config.yml"
+      - "--config=/etc/otelcol/otelcol-config-full.yml"
+      - "--config=/etc/otelcol/otelcol-config-observability.yml"
+      - "--config=/etc/otelcol/otelcol-config-extras.yml"
+      - "--feature-gates=service.profilesSupport"

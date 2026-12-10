@@ -1,0 +1,51 @@
+{
+  "title": "Order pipeline",
+  "uid": "rabbitmq-outbox",
+  "schemaVersion": 39,
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "type": "stat",
+      "title": "Orders recorded",
+      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 0 },
+      "datasource": { "type": "postgres", "uid": "rabbitmq-postgres" },
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "select count(*) as orders from orders;",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Unpublished in the outbox",
+      "description": "Non-zero means the broker is refusing publishes and the pipeline is holding orders rather than losing them.",
+      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 0 },
+      "datasource": { "type": "postgres", "uid": "rabbitmq-postgres" },
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "select count(*) as unpublished from outbox where published_at is null;",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Accounting entries",
+      "gridPos": { "h": 5, "w": 6, "x": 12, "y": 0 },
+      "datasource": { "type": "postgres", "uid": "rabbitmq-postgres" },
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "select count(*) as entries from accounting_entry;",
+          "refId": "A"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+Copyright The OpenTelemetry Authors
+SPDX-License-Identifier: Apache-2.0
+-->
+<Configuration status="WARN">
+  <Appenders>
+    <Console name="Console" target="SYSTEM_OUT">
+      <PatternLayout pattern="%d{HH:mm:ss.SSS} %-5level %logger{1} - %msg%n"/>
+    </Console>
+  </Appenders>
+  <Loggers>
+    <Logger name="consumerlab" level="info"/>
+    <!-- The consumer's own group-membership logging is the exercise in several of
+         these runs: it is what tells you the member was evicted for missing a poll. -->
+    <Logger name="org.apache.kafka.clients.consumer.internals" level="info"/>
+    <Logger name="org.apache.kafka.clients" level="warn"/>
+    <Root level="warn">
+      <AppenderRef ref="Console"/>
+    </Root>
+  </Loggers>
+</Configuration>

@@ -1,0 +1,102 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# Authenticated and authorized Kafka: the broker stops accepting anonymous clients
+# and starts checking what each one is allowed to do.
+#
+# By default the demo's broker listens on PLAINTEXT with no authorizer, so every
+# client is the same anonymous principal and every client may do anything --
+# including deleting the orders topic. That is the right trade for a demo and is not
+# what a cluster looks like anywhere else.
+#
+# Usage:
+#   docker compose -f compose.yaml -f compose.full.yaml -f compose.kafka-secure.yaml up -d
+#   ./src/kafka/kafka-admin.sh acls-grant     # least privilege per service
+#   ./src/kafka/kafka-admin.sh acls
+#
+# Two deliberate limits, both worth knowing rather than hiding:
+#
+#   * SASL_PLAINTEXT, not SASL_SSL. Authentication without encryption means these
+#     passwords cross the network in the clear. Production wants TLS, which needs a
+#     CA, a keystore per broker and a truststore per client -- a bigger step than
+#     this overlay, and orthogonal to what it demonstrates.
+#
+#   * SASL/PLAIN, not SCRAM. PLAIN keeps its users in the broker's configuration, so
+#     adding one is a broker restart and there is nothing to rotate. SCRAM stores
+#     them in the cluster metadata instead, but under KRaft the first credential has
+#     to exist before any client can authenticate, which means seeding it at
+#     `kafka-storage format --add-scram` time -- i.e. changing the image's startup,
+#     not just its environment.
+
+x-kafka-sasl: &kafka-sasl
+  # The controller listener is authenticated too, and it has to be. An unauthenticated
+  # internal listener means the broker registers itself as User:ANONYMOUS, and the
+  # moment an authorizer is configured ANONYMOUS has no CLUSTER_ACTION -- so the
+  # cluster cannot form at all. It fails as CLUSTER_AUTHORIZATION_FAILED on
+  # BROKER_REGISTRATION, which reads like a client problem and is not one.
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:SASL_PLAINTEXT,PLAINTEXT:SASL_PLAINTEXT
+  KAFKA_SASL_ENABLED_MECHANISMS: PLAIN
+  KAFKA_SASL_MECHANISM_INTER_BROKER_PROTOCOL: PLAIN
+  KAFKA_SASL_MECHANISM_CONTROLLER_PROTOCOL: PLAIN
+  KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+  # StandardAuthorizer is the KRaft authorizer; AclAuthorizer stored its ACLs in
+  # ZooKeeper, which no longer exists here.
+  KAFKA_AUTHORIZER_CLASS_NAME: org.apache.kafka.metadata.authorizer.StandardAuthorizer
+  # Without an ACL a request is denied, which is the point. The brokers talk to each
+  # other as User:admin, so admin has to be exempt or the cluster cannot form.
+  KAFKA_SUPER_USERS: User:admin
+  KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: "false"
+  # The users live here, one property per principal. The demo's three Kafka clients
+  # get one each so that an ACL can name them apart.
+  KAFKA_LISTENER_NAME_PLAINTEXT_PLAIN_SASL_JAAS_CONFIG: >-
+    org.apache.kafka.common.security.plain.PlainLoginModule required
+    username="admin" password="${KAFKA_ADMIN_PASSWORD:-admin-secret}"
+    user_admin="${KAFKA_ADMIN_PASSWORD:-admin-secret}"
+    user_checkout="${KAFKA_CHECKOUT_PASSWORD:-checkout-secret}"
+    user_accounting="${KAFKA_ACCOUNTING_PASSWORD:-accounting-secret}"
+    user_frauddetection="${KAFKA_FRAUD_PASSWORD:-fraud-secret}";
+  KAFKA_LISTENER_NAME_CONTROLLER_PLAIN_SASL_JAAS_CONFIG: >-
+    org.apache.kafka.common.security.plain.PlainLoginModule required
+    username="admin" password="${KAFKA_ADMIN_PASSWORD:-admin-secret}"
+    user_admin="${KAFKA_ADMIN_PASSWORD:-admin-secret}";
+
+services:
+  kafka:
+    environment: *kafka-sasl
+    # The default healthcheck lists topics to prove the broker is serving metadata,
+    # and that listing is a Kafka protocol request like any other -- so on this
+    # listener it needs credentials. Without them the SASL handshake never completes
+    # and the tool does not fail, it *waits*: measured at the full 20s timeout, killed
+    # rather than answering. The broker then never reports healthy, and every service
+    # that depends on it sits at "Waiting" indefinitely -- which reads like a broker
+    # that failed to start, and is really a client that was never allowed to ask.
+    #
+    # The credentials go in a file rather than on the command line, because a JAAS
+    # config inline has to survive quoting by YAML, the shell and Java in turn.
+    healthcheck:
+      test: >-
+        printf 'security.protocol=SASL_PLAINTEXT\nsasl.mechanism=PLAIN\nsasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule
+        required username="admin" password="${KAFKA_ADMIN_PASSWORD:-admin-secret}";\n'
+        > /tmp/healthcheck.properties &&
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list
+        --command-config /tmp/healthcheck.properties
+
+  # Produces orders, and provisions the topics on startup, so it needs Create and
+  # DescribeConfigs as well as Write.
+  checkout:
+    environment:
+      - KAFKA_SASL_MECHANISM=PLAIN
+      - KAFKA_SASL_USERNAME=checkout
+      - KAFKA_SASL_PASSWORD=${KAFKA_CHECKOUT_PASSWORD:-checkout-secret}
+
+  accounting:
+    environment:
+      - KAFKA_SASL_MECHANISM=PLAIN
+      - KAFKA_SASL_USERNAME=accounting
+      - KAFKA_SASL_PASSWORD=${KAFKA_ACCOUNTING_PASSWORD:-accounting-secret}
+
+  fraud-detection:
+    environment:
+      - KAFKA_SASL_MECHANISM=PLAIN
+      - KAFKA_SASL_USERNAME=frauddetection
+      - KAFKA_SASL_PASSWORD=${KAFKA_FRAUD_PASSWORD:-fraud-secret}

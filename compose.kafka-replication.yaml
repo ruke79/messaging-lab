@@ -1,0 +1,53 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# The replication-factor lab: how many replicas does a topic need?
+#
+# An opt-in overlay that adds one service and nothing else. It runs against the
+# three brokers of compose.kafka-cluster.yaml, on its own topics (repl-lab.*),
+# so `orders` is never involved.
+#
+#   make start-kafka-cluster
+#   ./src/kafka/replication-lab.sh build
+#   ./src/kafka/replication-lab.sh matrix
+#
+# The lab never stops a broker itself -- replication-lab.sh does that, and
+# restarts them even when interrupted. See src/kafka/REPLICATION-LAB.en.md.
+
+services:
+  replication-lab:
+    image: ${IMAGE_NAME}:${DEMO_VERSION}-replication-lab
+    container_name: replication-lab
+    build:
+      context: ./
+      dockerfile: ./src/kafka/replication-lab/Dockerfile
+      cache_from:
+        - ${IMAGE_NAME}:${DEMO_VERSION}-replication-lab
+    deploy:
+      resources:
+        limits:
+          memory: 400M
+    # Every phase is a run with an end; a restart policy would re-run it and
+    # append a second copy of its rows to the state file.
+    restart: "no"
+    profiles: ["lab"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      - KAFKA_ADDR
+      - REPLICATION_LAB_BROKERS_DOWN=${REPLICATION_LAB_BROKERS_DOWN:-0}
+      - REPLICATION_LAB_SUMMARY_ONLY=${REPLICATION_LAB_SUMMARY_ONLY:-false}
+      - REPLICATION_LAB_PREFIX=${REPLICATION_LAB_PREFIX:-repl-lab.}
+      - REPLICATION_LAB_PARTITIONS=${REPLICATION_LAB_PARTITIONS:-6}
+      - REPLICATION_LAB_RECORDS=${REPLICATION_LAB_RECORDS:-30}
+      - REPLICATION_LAB_WRITE_TIMEOUT_MS=${REPLICATION_LAB_WRITE_TIMEOUT_MS:-15000}
+      - REPLICATION_LAB_READ_TIMEOUT_MS=${REPLICATION_LAB_READ_TIMEOUT_MS:-20000}
+    volumes:
+      # Each phase appends its rows here so the last one can print the matrix.
+      - ${REPLICATION_LAB_STATE_DIR:-./.replication-lab}:/state
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"

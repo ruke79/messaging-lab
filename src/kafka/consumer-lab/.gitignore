@@ -1,0 +1,5 @@
+build/
+# Only ever created by running gradle in this directory by hand; the container build
+# uses the image's own gradle home.
+.gradle-home/
+.gradle/

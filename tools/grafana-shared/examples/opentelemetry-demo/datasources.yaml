@@ -1,0 +1,45 @@
+# Parameters the opentelemetry-demo project contributes to the shared Grafana.
+#
+# Register with:
+#   ./grafana-shared.sh add opentelemetry-demo \
+#       --from examples/opentelemetry-demo --network opentelemetry-demo
+#
+# The network is named opentelemetry-demo rather than <dir>_default, because the demo's
+# compose file names it explicitly. That is why --network is given here instead of
+# letting --project-dir guess it.
+#
+# These URLs are the demo's own service names, which resolve only once the shared
+# Grafana is attached to the demo's network. That attach is what `add` does.
+apiVersion: 1
+datasources:
+  - name: demo-prometheus
+    uid: otel-demo-prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    editable: true
+    jsonData:
+      # The demo's collector exports exemplars, which is what links a metric spike to
+      # the trace that caused it.
+      exemplarTraceIdDestinations:
+        - name: trace_id
+          datasourceUid: otel-demo-jaeger
+
+  - name: demo-jaeger
+    uid: otel-demo-jaeger
+    type: jaeger
+    access: proxy
+    url: http://jaeger:16686
+    editable: true
+
+  - name: demo-opensearch
+    uid: otel-demo-opensearch
+    type: grafana-opensearch-datasource
+    access: proxy
+    url: http://opensearch:9200
+    editable: true
+    jsonData:
+      database: otel
+      flavor: opensearch
+      version: 2.11.0
+      timeField: startTimeMillis

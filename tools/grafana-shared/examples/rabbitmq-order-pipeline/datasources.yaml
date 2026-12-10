@@ -1,0 +1,35 @@
+# Parameters the rabbitmq-order-pipeline project contributes to the shared Grafana.
+#
+# Register with:
+#   ./grafana-shared.sh add rabbitmq --project-dir /home/user/rabbitmq-order-pipeline \
+#       --from examples/rabbitmq-order-pipeline
+#
+# --project-dir guesses the network as rabbitmq-order-pipeline_default, which is what
+# compose names it, so no --network is needed here.
+#
+# Jaeger is only running when the project is started with compose.tracing.yaml. A
+# datasource for a service that is not up saves fine and fails on query, which is worth
+# knowing before concluding that Grafana is broken.
+apiVersion: 1
+datasources:
+  - name: rabbitmq-jaeger
+    uid: rabbitmq-jaeger
+    type: jaeger
+    access: proxy
+    url: http://jaeger:16686
+    editable: true
+
+  - name: rabbitmq-postgres
+    uid: rabbitmq-postgres
+    type: postgres
+    access: proxy
+    url: orders-db:5432
+    user: orders
+    editable: true
+    jsonData:
+      database: orders
+      sslmode: disable
+    secureJsonData:
+      # Matches POSTGRES_PASSWORD in the project's .env. Kept here rather than in the
+      # project so that the shared Grafana's secrets stay in one place.
+      password: orders_password

@@ -1,0 +1,40 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# Chapter 12: headless deployment.
+#
+# Interactive mode is what the ksqlDB lab uses by default: clients submit queries over
+# the REST API, and every statement is written to an internal command topic so that
+# each server in the cluster runs it. That is the right shape for developing.
+#
+# Headless mode is the right shape for production. The server runs exactly the queries
+# in a file and nothing else -- the REST API accepts no new statements, so a deployment
+# is a code change reviewed like any other, and nobody can drop a stream by hand at
+# three in the morning.
+#
+# Usage:
+#   docker compose -f compose.yaml -f compose.full.yaml -f compose.kafka-streams.yaml \
+#       -f compose.kafka-ksqldb.yaml -f compose.kafka-ksqldb-headless.yaml up -d ksqldb-server
+#
+# The ksqldb-lab.sh commands stop working while this is up, which is the point: there
+# is nothing to submit statements to. Check the server log instead.
+#
+# The two modes must not share a service id: the command topic written in interactive
+# mode is not read in headless mode, and a headless server that inherits an interactive
+# server's internal topics will refuse to start on a schema mismatch.
+
+services:
+  ksqldb-server:
+    environment:
+      KSQL_KSQL_SERVICE_ID: streams_lab_headless_
+      KSQL_KSQL_QUERIES_FILE: /opt/ksqldb-lab/headless.sql
+    healthcheck:
+      # The REST API is gone, so the readiness check has to be something else. A
+      # listening port is all there is; liveness in headless mode means the process is
+      # up and the queries in the file are running, which the log reports and an HTTP
+      # probe cannot.
+      test: nc -z localhost 8088 || exit 1
+      start_period: 30s
+      interval: 10s
+      timeout: 10s
+      retries: 20

@@ -1,0 +1,75 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# The Kafka Streams lab: chapters 2 to 7 of Mastering Kafka Streams and ksqlDB, run
+# against the demo's own orders topic rather than against a toy dataset.
+#
+# This is an opt-in overlay, like compose.kafka-secure.yaml and compose.kafka-mirror.yaml.
+# It adds no service to the demo itself; nothing here runs unless you ask for it.
+#
+# Usage:
+#   docker compose -f compose.yaml -f compose.full.yaml -f compose.kafka-streams.yaml up -d
+#   ./src/kafka/streams-lab.sh topics       # the lab's topics, created explicitly
+#   ./src/kafka/streams-lab.sh seed         # catalog and currency rates
+#   ./src/kafka/streams-lab.sh run stateless
+#
+# See src/kafka/STREAM-PROCESSING-LAB.en.md for what each exercise is meant to show.
+
+services:
+  streams-lab:
+    image: ${IMAGE_NAME}:${DEMO_VERSION}-streams-lab
+    container_name: streams-lab
+    build:
+      context: ./
+      dockerfile: ./src/kafka/streams-lab/Dockerfile
+      cache_from:
+        - ${IMAGE_NAME}:${DEMO_VERSION}-streams-lab
+    deploy:
+      resources:
+        limits:
+          memory: 500M
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "${DOCKER_BIND_IP:-127.0.0.1}:${STREAMS_LAB_QUERY_PORT:-7000}:7000"
+    environment:
+      - KAFKA_ADDR
+      # Passed through so the labs work against compose.kafka-secure.yaml. Unset on
+      # the plaintext default, where Config.applySasl then does nothing.
+      - KAFKA_SASL_MECHANISM
+      - KAFKA_SASL_USERNAME
+      - KAFKA_SASL_PASSWORD
+      - KAFKA_SECURITY_PROTOCOL
+      - KAFKA_TOPIC
+      # Which exercise to run. streams-lab.sh sets this; the default keeps the
+      # container useful if you bring the overlay up on its own.
+      - STREAMS_LAB=${STREAMS_LAB:-stateless}
+      - STREAMS_LAB_API=${STREAMS_LAB_API:-dsl}
+      - STREAMS_LAB_THREADS=${STREAMS_LAB_THREADS:-1}
+      - STREAMS_LAB_SUPPRESS=${STREAMS_LAB_SUPPRESS:-false}
+      - STREAMS_LAB_STANDBYS=${STREAMS_LAB_STANDBYS:-1}
+      # Repartition and changelog topics Kafka Streams creates for itself. One suits
+      # the single broker demo; compose.kafka-streams-cluster.yaml raises it to three,
+      # which the cluster's min.insync.replicas=2 requires rather than merely prefers.
+      - STREAMS_LAB_REPLICATION_FACTOR=${STREAMS_LAB_REPLICATION_FACTOR:-1}
+      - STREAMS_LAB_INSTANCE_ID=${STREAMS_LAB_INSTANCE_ID:-}
+      - STREAMS_LAB_CACHE_BYTES=${STREAMS_LAB_CACHE_BYTES:-10485760}
+      - STREAMS_LAB_COMMIT_MS=${STREAMS_LAB_COMMIT_MS:-30000}
+      - STREAMS_LAB_HIGH_VALUE=${STREAMS_LAB_HIGH_VALUE:-500}
+      - STREAMS_LAB_WINDOW_SECONDS=${STREAMS_LAB_WINDOW_SECONDS:-60}
+      - STREAMS_LAB_GRACE_SECONDS=${STREAMS_LAB_GRACE_SECONDS:-10}
+      # The state directory is a volume so that restarting the container exercises
+      # restore-from-checkpoint rather than a full changelog replay every time.
+      - STREAMS_LAB_STATE_DIR=/var/lib/streams-lab
+    volumes:
+      - streams-lab-state:/var/lib/streams-lab
+    logging: &logging
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+volumes:
+  streams-lab-state:

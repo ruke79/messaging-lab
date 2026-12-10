@@ -1,0 +1,43 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+spring:
+  main:
+    banner-mode: off
+    web-application-type: none
+
+logging:
+  level:
+    root: warn
+    repllab: info
+    org.apache.kafka: error
+
+replication-lab:
+  bootstrap: ${KAFKA_ADDR:kafka:9092}
+  # How many brokers are deliberately down right now. The runner script sets
+  # this; the lab never stops a broker itself.
+  brokers-down: ${REPLICATION_LAB_BROKERS_DOWN:0}
+  # Where the phases accumulate their results, so the last one can print the
+  # whole matrix. A run with no mount still works, one phase at a time.
+  state-file: ${REPLICATION_LAB_STATE:/state/results.tsv}
+  # print-matrix as the final step rather than another probe round.
+  summary-only: ${REPLICATION_LAB_SUMMARY_ONLY:false}
+  topic-prefix: ${REPLICATION_LAB_PREFIX:repl-lab.}
+  # Six partitions over three brokers, not one. With a single partition an RF=1
+  # topic survives a broker failure whenever its one replica happened to be
+  # somewhere else -- which it did, on the first run, making "RF=1 loses data"
+  # look false. Spread across every broker, losing one always costs something.
+  partitions: ${REPLICATION_LAB_PARTITIONS:6}
+  records-per-phase: ${REPLICATION_LAB_RECORDS:30}
+  # A refused write should come back as an error, not as a hang. acks=all with
+  # min.insync.replicas unmet fails fast, so this only has to be long enough to
+  # not be flaky.
+  write-timeout-ms: ${REPLICATION_LAB_WRITE_TIMEOUT_MS:15000}
+  read-timeout-ms: ${REPLICATION_LAB_READ_TIMEOUT_MS:20000}
+  # The durability run, driven a step at a time by replication-lab.sh. Empty
+  # means the replication-factor matrix instead.
+  step: ${REPLICATION_LAB_STEP:}
+  label: ${REPLICATION_LAB_LABEL:after the failure}
+  # Set for the step that destroys the RF=1 topic's only copy, where losing the
+  # records is the expected result and finding them would be the bug.
+  expect-rf1-loss: ${REPLICATION_LAB_EXPECT_RF1_LOSS:false}

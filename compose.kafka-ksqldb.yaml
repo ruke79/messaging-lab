@@ -1,0 +1,95 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# The ksqlDB lab: chapters 8 to 12 of Mastering Kafka Streams and ksqlDB.
+#
+# ksqlDB is a Kafka Streams application with a SQL front end, so everything the Streams
+# lab next door does by hand has an equivalent here in a few lines of SQL. Running both
+# over the same topics is the point: the difference between them is the interface, not
+# the engine.
+#
+# This is an opt-in overlay. It adds no service to the demo itself.
+#
+# Usage:
+#   docker compose -f compose.yaml -f compose.full.yaml -f compose.kafka-streams.yaml \
+#       -f compose.kafka-ksqldb.yaml up -d
+#   ./src/kafka/ksqldb-lab.sh run 01-collections.sql
+#   ./src/kafka/ksqldb-lab.sh cli
+#
+# The Streams lab is a prerequisite for the interesting parts: ksqlDB reads
+# orders.enriched, which the stateless exercise produces, because the demo's own orders
+# topic is protobuf with no schema registry and ksqlDB would need one to read it.
+
+services:
+  ksqldb-server:
+    image: confluentinc/ksqldb-server:0.29.0
+    container_name: ksqldb-server
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "${DOCKER_BIND_IP:-127.0.0.1}:${KSQLDB_PORT:-8088}:8088"
+    environment:
+      KSQL_BOOTSTRAP_SERVERS: ${KAFKA_ADDR}
+      KSQL_LISTENERS: http://0.0.0.0:8088
+      KSQL_KSQL_SERVICE_ID: streams_lab_
+      # The demo runs a single broker, so every internal topic ksqlDB creates for
+      # itself -- the command topic above all -- has to ask for one replica. The
+      # default is three, and topic creation simply fails without this.
+      KSQL_KSQL_INTERNAL_TOPIC_REPLICAS: 1
+      KSQL_KSQL_STREAMS_REPLICATION_FACTOR: 1
+      KSQL_KSQL_SINK_REPLICAS: 1
+      # Records that fail to deserialize go here rather than stopping the query, which
+      # is the SQL-side equivalent of the LogAndContinue handler in the Streams lab.
+      KSQL_KSQL_LOGGING_PROCESSING_TOPIC_AUTO_CREATE: "true"
+      KSQL_KSQL_LOGGING_PROCESSING_STREAM_AUTO_CREATE: "true"
+      KSQL_KSQL_LOGGING_PROCESSING_TOPIC_REPLICATION_FACTOR: 1
+      # How long a stream-table join waits for the table side before processing the
+      # stream side alone. At the default of 0, a query started against a topic that
+      # already holds history races its own table: the stream is read at full speed
+      # while the table is still loading, and an INNER JOIN drops every record that
+      # arrives before its row does. Left at 0 here, 03-aggregations.sql aggregates
+      # three of a hundred and twenty-nine line items and reports no error at all.
+      KSQL_KSQL_STREAMS_MAX_TASK_IDLE_MS: 10000
+      # Embedded Connect (chapter 9). One process runs both the SQL engine and a
+      # Connect worker, which is the right trade for a lab and the wrong one for
+      # production, where a connector's failures should not take the queries with them.
+      KSQL_KSQL_CONNECT_WORKER_CONFIG: /etc/ksqldb/connect.properties
+      # Off by default here. Left on, the server reports its version to Confluent every
+      # 24 hours, and in a network that does not allow it, says so in four ERROR lines
+      # at every startup that have nothing to do with the queries.
+      KSQL_CONFLUENT_SUPPORT_METRICS_ENABLE: "false"
+      KSQL_HEAP_OPTS: -Xmx700m
+    volumes:
+      - ./src/kafka/ksqldb-lab:/opt/ksqldb-lab:ro
+      - ./src/kafka/ksqldb-lab/connect.properties:/etc/ksqldb/connect.properties:ro
+    healthcheck:
+      test: curl -sf http://localhost:8088/info || exit 1
+      start_period: 30s
+      interval: 10s
+      timeout: 10s
+      retries: 20
+    logging: &logging
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  # Stays up doing nothing so that `ksqldb-lab.sh cli` has somewhere to attach. The
+  # CLI is a client; it holds no state and can be restarted at will.
+  ksqldb-cli:
+    image: confluentinc/ksqldb-cli:0.29.0
+    container_name: ksqldb-cli
+    depends_on:
+      ksqldb-server:
+        condition: service_healthy
+    entrypoint: /bin/sh
+    tty: true
+    volumes:
+      - ./src/kafka/ksqldb-lab:/opt/ksqldb-lab:ro
+    logging: *logging

@@ -1,0 +1,54 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# The ksqlDB lab, against the three broker cluster.
+#
+# ksqlDB is a Kafka Streams application, so it fails on the cluster for exactly the
+# reason the Streams lab does, only sooner: compose.kafka-ksqldb.yaml pins every
+# replication setting to 1 because the demo's single broker cannot satisfy ksqlDB's
+# own default of 3. On compose.kafka-cluster.yaml the brokers carry
+# min.insync.replicas=2, which a new topic inherits, and a one replica topic can never
+# reach two in sync. The command topic is written before any query is accepted, so the
+# server does not get as far as reporting a query error -- it simply never becomes
+# ready.
+#
+# Usage -- after the cluster, Streams and ksqlDB overlays:
+#
+#   docker compose -f compose.yaml -f compose.full.yaml \
+#       -f compose.kafka-cluster.yaml \
+#       -f compose.kafka-streams.yaml -f compose.kafka-streams-cluster.yaml \
+#       -f compose.kafka-ksqldb.yaml -f compose.kafka-ksqldb-cluster.yaml up -d
+#
+# Combining this with compose.kafka-ksqldb-headless.yaml, put the headless file last.
+# Both set a service id, and the one loaded later wins; headless has to keep its own,
+# because a headless server that inherits an interactive server's internal topics
+# refuses to start on a schema mismatch.
+#
+# A service id is a set of internal topics, and their replication factor is fixed when
+# they are created. Switching an existing service id from one broker to three does not
+# re-create them, so this file also moves the id: a cluster run starts clean rather
+# than inheriting one replica topics that the cluster's min ISR then rejects. The cost
+# is that queries registered on the single broker are not visible here; re-run the SQL
+# files.
+
+services:
+  ksqldb-server:
+    environment:
+      KSQL_BOOTSTRAP_SERVERS: kafka:9092,kafka-2:9092,kafka-3:9092
+      # Its own bookkeeping: the command topic, the config topic, and the consumer
+      # offsets it manages for each query.
+      KSQL_KSQL_INTERNAL_TOPIC_REPLICAS: 3
+      # Repartition and changelog topics for the queries themselves.
+      KSQL_KSQL_STREAMS_REPLICATION_FACTOR: 3
+      # Topics that CREATE STREAM ... AS SELECT writes its output to.
+      KSQL_KSQL_SINK_REPLICAS: 3
+      # The processing log, which is where a deserialization failure goes instead of
+      # stopping the query.
+      KSQL_KSQL_LOGGING_PROCESSING_TOPIC_REPLICATION_FACTOR: 3
+      # Not the same topics as the single-broker run. See the note above.
+      KSQL_KSQL_SERVICE_ID: streams_lab_cluster_
+    depends_on:
+      kafka-2:
+        condition: service_healthy
+      kafka-3:
+        condition: service_healthy

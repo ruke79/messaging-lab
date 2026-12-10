@@ -1,0 +1,37 @@
+{
+  "outputs": [
+    {
+      "topic": "orders.catalogued",
+      "timestamp": 1000,
+      "key": "OLJCESPC7Z",
+      "value": {
+        "ORDER_ID": "order-1",
+        "AMOUNT": 601.0,
+        "PRODUCT_NAME": "National Park Foundation Explorascope",
+        "VALUE_BAND": "high"
+      }
+    },
+    {
+      "topic": "orders.catalogued",
+      "timestamp": 2000,
+      "key": "OLJCESPC7Z",
+      "value": {
+        "ORDER_ID": "order-2",
+        "AMOUNT": 120.0,
+        "PRODUCT_NAME": "National Park Foundation Explorascope",
+        "VALUE_BAND": "medium"
+      }
+    },
+    {
+      "topic": "orders.catalogued",
+      "timestamp": 3000,
+      "key": "NOSUCHPROD",
+      "value": {
+        "ORDER_ID": "order-3",
+        "AMOUNT": 9.0,
+        "PRODUCT_NAME": "unknown product",
+        "VALUE_BAND": "low"
+      }
+    }
+  ]
+}

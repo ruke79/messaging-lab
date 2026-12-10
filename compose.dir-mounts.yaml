@@ -1,0 +1,73 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# Directory mount layer: replaces every single-file bind mount in the core and
+# full layers with a bind mount of the directory that holds the file.
+#
+# Some Docker hosts fail to bind-mount an individual file while mounting a
+# directory works. Rancher Desktop under WSL is the case this was written for:
+# the files live in one WSL distro and the daemon runs in another, and when that
+# share goes stale the daemon cannot find the source path, substitutes an empty
+# directory, and the container dies at create time with
+#
+#   error mounting "/mnt/wsl/rancher-desktop/run/docker-mounts/<uuid>" to rootfs
+#   at "/docker-entrypoint-initdb.d/init.sql": not a directory
+#
+# Because most services are gated behind depends_on, one such failure aborts the
+# whole `up` and leaves the rest of the demo in Created.
+#
+# Fixing the host is the better answer -- re-enable the WSL integration for the
+# distro, or restart Rancher Desktop with the distro already running. This layer
+# is the escape hatch for when that is not an option, and it changes nothing
+# about what the services read: each one is pointed at the same file through a
+# directory that is mounted instead.
+#
+# Covers the three file mounts in compose.yaml and compose.full.yaml. The
+# observability layer has three more (jaeger, grafana, prometheus); those are in
+# compose.dir-mounts-observability.yaml, which is loaded alongside this one when
+# observability is up.
+#
+# Usage, before compose.extras.yaml:
+#   docker compose -f compose.yaml -f compose.full.yaml \
+#     -f compose.dir-mounts.yaml -f compose.extras.yaml up -d
+#
+# With observability, add both files:
+#   docker compose -f compose.yaml -f compose.full.yaml -f compose.observability.yaml \
+#     -f compose.dir-mounts.yaml -f compose.dir-mounts-observability.yaml \
+#     -f compose.extras.yaml up -d
+#
+# See src/kafka/README.en.md.
+
+services:
+  # init.sql is the only file in src/postgresql, and postgres runs every *.sql
+  # it finds in the directory, so mounting the directory runs the same script.
+  astronomy-db:
+    volumes: !override
+      - ./src/postgresql:/docker-entrypoint-initdb.d:ro
+
+  # otel-config.yml sits at the repository root, so the directory to mount is the
+  # repository. It is read-only and the service reads one file out of it, named by
+  # OTEL_CONFIG_FILE.
+  product-catalog:
+    environment:
+      - OTEL_CONFIG_FILE=/cfg/otel-config.yml
+    volumes: !override
+      - .:/cfg:ro
+
+  # The four collector configs all live in src/otel-collector, so one directory
+  # mount replaces all of them. The command has to move with them because it
+  # names each config by absolute path.
+  #
+  # This is the command for compose.yaml + compose.full.yaml. With the
+  # observability layer, add:
+  #   - "--config=/etc/otelcol/otelcol-config-observability.yml"
+  otel-collector:
+    command: !override
+      - "--config=/etc/otelcol/otelcol-config.yml"
+      - "--config=/etc/otelcol/otelcol-config-full.yml"
+      - "--config=/etc/otelcol/otelcol-config-extras.yml"
+      - "--feature-gates=service.profilesSupport"
+    volumes: !override
+      - ${HOST_FILESYSTEM}:/hostfs:ro
+      - ${DOCKER_SOCK}:/var/run/docker.sock:ro
+      - ./src/otel-collector:/etc/otelcol:ro

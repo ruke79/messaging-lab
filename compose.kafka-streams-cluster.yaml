@@ -1,0 +1,52 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# The Streams lab, against the three broker cluster.
+#
+# compose.kafka-streams.yaml is written for the demo's single broker: one bootstrap
+# address, and one replica for everything the lab creates. On compose.kafka-cluster.yaml
+# the second of those does not merely waste the other two brokers -- it stops the lab
+# from running at all.
+#
+# The cluster's brokers carry min.insync.replicas=2. A topic inherits that at creation
+# unless it says otherwise, and a one replica topic can never have two replicas in sync.
+# Kafka Streams produces to its own repartition and changelog topics with acks=all
+# (enable.idempotence has been the producer default since 3.0, and Streams does not
+# override acks for at-least-once), so every write to them is rejected with
+# NOT_ENOUGH_REPLICAS. The exercise fails on its first stateful operation, and the error
+# names the internal topic rather than anything you wrote.
+#
+# Usage -- this file goes after both of the overlays it joins:
+#
+#   docker compose -f compose.yaml -f compose.full.yaml \
+#       -f compose.kafka-cluster.yaml -f compose.kafka-streams.yaml \
+#       -f compose.kafka-streams-cluster.yaml up -d
+#
+# streams-lab.sh creates the lab's own topics from the host rather than from the
+# container, so it needs the replication factor in the shell as well as here, and it
+# needs to be told about both overlays or it reports the cluster's brokers as orphans:
+#
+#   export EXTRA_COMPOSE_FILES="-f compose.kafka-cluster.yaml -f compose.kafka-streams-cluster.yaml"
+#   export STREAMS_LAB_REPLICATION_FACTOR=3
+#   ./src/kafka/streams-lab.sh topics
+#   ./src/kafka/streams-lab.sh seed
+#   ./src/kafka/streams-lab.sh run stateless
+#
+# See src/kafka/STREAM-PROCESSING-LAB.en.md for what each exercise shows.
+
+services:
+  streams-lab:
+    environment:
+      # The same three addresses the cluster overlay gives checkout, accounting and
+      # fraud-detection. A single bootstrap broker does find the other two, so this
+      # looks optional right up until a failover scenario kills that one broker and
+      # this is the only container that cannot come back.
+      - KAFKA_ADDR=kafka:9092,kafka-2:9092,kafka-3:9092
+      # Repartition and changelog topics Kafka Streams creates for itself. Three here
+      # is not a preference: see the note above about min.insync.replicas=2.
+      - STREAMS_LAB_REPLICATION_FACTOR=${STREAMS_LAB_REPLICATION_FACTOR:-3}
+    depends_on:
+      kafka-2:
+        condition: service_healthy
+      kafka-3:
+        condition: service_healthy

@@ -1,0 +1,97 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# The multi-threaded consumer lab: the threading models from Igor Buzatović's
+# "Multi-Threaded Message Consumption with the Apache Kafka Consumer", built so the
+# difference between them can be measured rather than argued about.
+#
+# This is an opt-in overlay, like compose.kafka-streams.yaml. It adds no service to the
+# demo itself; nothing here runs unless you ask for it.
+#
+# Usage:
+#   docker compose -f compose.yaml -f compose.full.yaml -f compose.kafka-consumer.yaml up -d
+#   ./src/kafka/consumer-lab.sh topics
+#   ./src/kafka/consumer-lab.sh seed 300
+#   ./src/kafka/consumer-lab.sh run multi-threaded
+#
+# On virtual threads instead of the pool, and on JDK 25 instead of 21:
+#   CONSUMER_LAB_EXECUTOR=virtual ./src/kafka/consumer-lab.sh run naive-pool
+#   docker compose -f compose.yaml -f compose.full.yaml \
+#       -f compose.kafka-consumer.yaml -f compose.kafka-consumer-jdk25.yaml \
+#       build consumer-lab
+#
+# See src/kafka/MULTI-THREADED-CONSUMER.en.md for what each run is meant to show.
+
+services:
+  consumer-lab:
+    image: ${IMAGE_NAME}:${DEMO_VERSION}-consumer-lab
+    container_name: consumer-lab
+    build:
+      context: ./
+      dockerfile: ./src/kafka/consumer-lab/Dockerfile
+      cache_from:
+        - ${IMAGE_NAME}:${DEMO_VERSION}-consumer-lab
+    deploy:
+      resources:
+        limits:
+          # The pool is sized from the CPU allowance, not from memory, but a run with a
+          # large max.poll.records holds a whole fetch in the task queue.
+          memory: 400M
+    # `no`, not unless-stopped. Several exercises here are meant to end -- with a
+    # CONSUMER_LAB_STOP_AFTER, or with the container being killed to show what an
+    # uncommitted offset costs -- and a restart policy would quietly re-run them and
+    # overwrite the result being measured.
+    restart: "no"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      - KAFKA_ADDR
+      # Passed through so the labs work against compose.kafka-secure.yaml. Unset on
+      # the plaintext default, where Config.applySasl then does nothing.
+      - KAFKA_SASL_MECHANISM
+      - KAFKA_SASL_USERNAME
+      - KAFKA_SASL_PASSWORD
+      - KAFKA_SECURITY_PROTOCOL
+      # Which threading model. consumer-lab.sh passes this; the default keeps the
+      # container useful if you bring the overlay up on its own.
+      - CONSUMER_LAB_MODEL=${CONSUMER_LAB_MODEL:-multi-threaded}
+      - CONSUMER_LAB_TOPIC=${CONSUMER_LAB_TOPIC:-consumer-lab.input}
+      - CONSUMER_LAB_PROCESSED_TOPIC=${CONSUMER_LAB_PROCESSED_TOPIC:-consumer-lab.processed}
+      - CONSUMER_LAB_DLQ_TOPIC=${CONSUMER_LAB_DLQ_TOPIC:-consumer-lab.dlq}
+      - CONSUMER_LAB_GROUP=${CONSUMER_LAB_GROUP:-consumer-lab}
+      - CONSUMER_LAB_INSTANCE=${CONSUMER_LAB_INSTANCE:-a}
+      - CONSUMER_LAB_THREADS=${CONSUMER_LAB_THREADS:-}
+      # platform (a fixed pool of CONSUMER_LAB_THREADS) or virtual (a thread per
+      # task, no pool). Only naive-pool and multi-threaded have a pool to swap;
+      # thread-per-consumer has none and ignores this.
+      - CONSUMER_LAB_EXECUTOR=${CONSUMER_LAB_EXECUTOR:-platform}
+      - CONSUMER_LAB_PROCESSING_MS=${CONSUMER_LAB_PROCESSING_MS:-100}
+      - CONSUMER_LAB_PROCESSING_JITTER_MS=${CONSUMER_LAB_PROCESSING_JITTER_MS:-50}
+      - CONSUMER_LAB_MAX_POLL_RECORDS=${CONSUMER_LAB_MAX_POLL_RECORDS:-100}
+      - CONSUMER_LAB_MAX_POLL_INTERVAL_MS=${CONSUMER_LAB_MAX_POLL_INTERVAL_MS:-300000}
+      - CONSUMER_LAB_SESSION_TIMEOUT_MS=${CONSUMER_LAB_SESSION_TIMEOUT_MS:-45000}
+      - CONSUMER_LAB_AUTO_COMMIT=${CONSUMER_LAB_AUTO_COMMIT:-true}
+      - CONSUMER_LAB_COMMIT_INTERVAL_MS=${CONSUMER_LAB_COMMIT_INTERVAL_MS:-5000}
+      # The two switches that each remove one of the article's safety mechanisms.
+      - CONSUMER_LAB_PAUSE=${CONSUMER_LAB_PAUSE:-true}
+      - CONSUMER_LAB_REBALANCE_LISTENER=${CONSUMER_LAB_REBALANCE_LISTENER:-true}
+      - CONSUMER_LAB_FAIL_RATE=${CONSUMER_LAB_FAIL_RATE:-0}
+      - CONSUMER_LAB_ON_ERROR=${CONSUMER_LAB_ON_ERROR:-retry}
+      - CONSUMER_LAB_RETRY_BACKOFF_MS=${CONSUMER_LAB_RETRY_BACKOFF_MS:-1000}
+      - CONSUMER_LAB_TRACK=${CONSUMER_LAB_TRACK:-true}
+      - CONSUMER_LAB_STOP_AFTER=${CONSUMER_LAB_STOP_AFTER:-0}
+      - CONSUMER_LAB_REPORT_INTERVAL_MS=${CONSUMER_LAB_REPORT_INTERVAL_MS:-5000}
+      # The commit scenarios (chapter 4). One partition, so an offset is a record
+      # number; the run id ties the crash phase of a scenario to its check phase.
+      - CONSUMER_LAB_COMMITS_TOPIC=${CONSUMER_LAB_COMMITS_TOPIC:-consumer-lab.commits}
+      - CONSUMER_LAB_COMMITS_RUN
+      - CONSUMER_LAB_COMMITS_INTERVAL_MS=${CONSUMER_LAB_COMMITS_INTERVAL_MS:-5000}
+      - CONSUMER_LAB_COMMITS_RECORDS=${CONSUMER_LAB_COMMITS_RECORDS:-80}
+      - CONSUMER_LAB_COMMITS_WORK_MS=${CONSUMER_LAB_COMMITS_WORK_MS:-100}
+      - CONSUMER_LAB_COMMITS_BATCHES=${CONSUMER_LAB_COMMITS_BATCHES:-200}
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"

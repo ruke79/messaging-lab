@@ -1,0 +1,29 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# Scaled consumer layer: runs several replicas of each consumer group member so
+# the partitions of the orders topic are split between them and a replica
+# joining or leaving triggers a real rebalance.
+#
+# Replicas beyond KAFKA_TOPIC_PARTITIONS stay idle, because a partition is only
+# ever assigned to one member of a group.
+#
+# The replicas drop container_name, so reach their logs through compose:
+#   docker compose ... logs -f fraud-detection
+#
+# Usage:
+#   docker compose -f compose.yaml -f compose.full.yaml \
+#     -f compose.kafka-scale.yaml up
+#
+# See src/kafka/README.en.md.
+
+services:
+  accounting:
+    container_name: !reset null
+    deploy:
+      replicas: ${KAFKA_CONSUMER_REPLICAS}
+
+  fraud-detection:
+    container_name: !reset null
+    deploy:
+      replicas: ${KAFKA_CONSUMER_REPLICAS}

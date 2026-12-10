@@ -1,0 +1,4 @@
+# Runtime state, not source: created by grafana-shared.sh on the machine it runs on.
+provisioning/datasources/
+provisioning/dashboards/
+projects/

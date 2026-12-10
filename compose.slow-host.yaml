@@ -1,0 +1,97 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# Slow host layer: widens every startup healthcheck budget so that a host where
+# containers take minutes rather than seconds to become ready still reaches a
+# running demo.
+#
+# The demo's healthchecks allow roughly 110 seconds from container start to
+# healthy. That is generous on a laptop and far too tight on, for example,
+# Rancher Desktop under WSL, where a single container can take three or four
+# minutes. Because most services are gated behind `depends_on:
+# condition: service_healthy`, one service missing the budget aborts the whole
+# `up` and leaves the rest of the demo in Created.
+#
+# Only the timings are overridden. Compose merges healthcheck maps key by key,
+# so each service keeps the `test` command from compose.yaml.
+#
+# This is a workaround for a slow machine, not a setting to carry into a real
+# deployment. It relaxes liveness as well as startup, so a genuinely hung
+# service goes unnoticed for five minutes instead of one. A production system
+# separates the two -- in Kubernetes, a generous startupProbe with a strict
+# livenessProbe -- and sets both from measured startup times.
+#
+# Every service named here comes from compose.yaml or compose.full.yaml, so this
+# layer composes with or without compose.observability.yaml. The observability
+# services keep their own budgets: naming a service that the loaded files do not
+# define makes the whole project invalid, and those are not the ones that miss
+# the budget in practice.
+#
+# Usage, before compose.extras.yaml so a fork's own extras still win:
+#   docker compose -f compose.yaml -f compose.full.yaml \
+#     -f compose.observability.yaml -f compose.slow-host.yaml \
+#     -f compose.extras.yaml up -d
+#
+# or with any Makefile start target:
+#   make start DOCKER_COMPOSE_FILES_EXTRAS="-f compose.slow-host.yaml -f compose.extras.yaml"
+#
+# See src/kafka/README.en.md.
+
+x-slow-healthcheck: &slow-healthcheck
+  start_period: 60s
+  interval: 5s
+  retries: 60
+
+services:
+  # Infrastructure first: these carry a 55 to 60 second budget and everything
+  # else waits on them, so they are the first to abort a start on a slow host.
+  astronomy-db:
+    healthcheck: *slow-healthcheck
+
+  kafka:
+    healthcheck: *slow-healthcheck
+
+  valkey-cart:
+    healthcheck: *slow-healthcheck
+
+  ad:
+    healthcheck: *slow-healthcheck
+
+  checkout:
+    healthcheck: *slow-healthcheck
+
+  currency:
+    healthcheck: *slow-healthcheck
+
+  email:
+    healthcheck: *slow-healthcheck
+
+  flagd-ui:
+    healthcheck: *slow-healthcheck
+
+  frontend:
+    healthcheck: *slow-healthcheck
+
+  frontend-proxy:
+    healthcheck: *slow-healthcheck
+
+  image-provider:
+    healthcheck: *slow-healthcheck
+
+  payment:
+    healthcheck: *slow-healthcheck
+
+  product-catalog:
+    healthcheck: *slow-healthcheck
+
+  quote:
+    healthcheck: *slow-healthcheck
+
+  recommendation:
+    healthcheck: *slow-healthcheck
+
+  shipping:
+    healthcheck: *slow-healthcheck
+
+  telemetry-docs:
+    healthcheck: *slow-healthcheck

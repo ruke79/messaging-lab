@@ -1,0 +1,5 @@
+# The protobuf definitions are copied in from pb/ at build time, exactly as the
+# fraud-detection service does it, so the copy is never committed.
+src/main/proto/
+build/
+.gradle/
