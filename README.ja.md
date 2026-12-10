@@ -1,6 +1,11 @@
+<!-- markdownlint-disable MD013 -->
+<!-- Line length is off for this file only. The English original wraps
+     at 80 columns, which works because English breaks at spaces.
+     Japanese prose has none, so wrapping it mechanically would put
+     the breaks mid-phrase. -->
 # RabbitMQ Order Pipeline
 
-> このドキュメントは [README.en.md](README.en.md)(英語原文) の韓国語翻訳版です。コマンド、
+> このドキュメントは [README.md](README.md)(英語原文) の日本語翻訳版です。コマンド、
 > 設定値、ログ・メトリクスの出力は原文のまま残し、説明文とコードブロック内のコメントのみ
 > 翻訳しています。原文が更新された場合は、このドキュメントも併せて更新する必要があります。
 
