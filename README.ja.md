@@ -5,6 +5,19 @@
 > このドキュメントは [README.md](README.md)（英語原文）の日本語翻訳版です。コマンドや
 > パス、ファイル名は原文のままにしており、説明文とコードブロック内の説明のみを
 > 翻訳しています。原文が更新された場合は、このドキュメントも併せて更新する必要があります。
+>
+> 日本語訳の一覧(英語原文の隣に `.ja.md` があります):
+>
+> - [src/kafka/README.ja.md](src/kafka/README.ja.md)
+> - [OPERATIONS.ja.md](src/kafka/OPERATIONS.ja.md)
+> - [MULTI-NODE.ja.md](src/kafka/MULTI-NODE.ja.md)
+> - [REPLICATION-LAB.ja.md](src/kafka/REPLICATION-LAB.ja.md)
+> - [TRANSACTIONS-LAB.ja.md](src/kafka/TRANSACTIONS-LAB.ja.md)
+> - [COMMITS-AND-OFFSETS.ja.md](src/kafka/COMMITS-AND-OFFSETS.ja.md)
+> - [MULTI-THREADED-CONSUMER.ja.md](src/kafka/MULTI-THREADED-CONSUMER.ja.md)
+> - [STREAM-PROCESSING-LAB.ja.md](src/kafka/STREAM-PROCESSING-LAB.ja.md)
+> - [METRICS-MANUAL.ja.md](src/kafka/METRICS-MANUAL.ja.md)
+> - [tools/grafana-shared/README.ja.md](tools/grafana-shared/README.ja.md)
 
 Kafkaの3〜12章と、Kafka Streams / ksqlDBの本の2〜12章について、おもちゃのデータセットではなく
 [OpenTelemetry デモ](https://github.com/open-telemetry/opentelemetry-demo)の実際の

@@ -2,8 +2,21 @@
 
 # Kafka labs for the OpenTelemetry demo
 
-> 日本語訳: [README.ja.md](README.ja.md). It was made from an earlier revision of
-> this bundle, so where the two differ this file is current.
+> 日本語訳 (Japanese translations): every document has a `.ja.md` beside it —
+> [README.ja.md](README.ja.md) ·
+> [src/kafka/README](src/kafka/README.ja.md) ·
+> [OPERATIONS](src/kafka/OPERATIONS.ja.md) ·
+> [MULTI-NODE](src/kafka/MULTI-NODE.ja.md) ·
+> [REPLICATION-LAB](src/kafka/REPLICATION-LAB.ja.md) ·
+> [TRANSACTIONS-LAB](src/kafka/TRANSACTIONS-LAB.ja.md) ·
+> [COMMITS-AND-OFFSETS](src/kafka/COMMITS-AND-OFFSETS.ja.md) ·
+> [MULTI-THREADED-CONSUMER](src/kafka/MULTI-THREADED-CONSUMER.ja.md) ·
+> [STREAM-PROCESSING-LAB](src/kafka/STREAM-PROCESSING-LAB.ja.md) ·
+> [METRICS-MANUAL](src/kafka/METRICS-MANUAL.ja.md) ·
+> [tools/grafana-shared](tools/grafana-shared/README.ja.md).
+> `README.ja.md`, `src/kafka/README.ja.md` and `STREAM-PROCESSING-LAB.ja.md` were
+> made from an earlier revision of this bundle, so where they differ the English
+> file is current; the others are translations of the current text.
 
 Kafka worked through against the
 [OpenTelemetry demo](https://github.com/open-telemetry/opentelemetry-demo)'s own
@@ -114,9 +127,10 @@ says so, and the book is where the explanation belongs.
 
 **The Korean documents.** These docs were written with Korean as the default and
 English alongside. Here English is the default and the Korean versions are left
-out; `README.ja.md` and `src/kafka/README.ja.md` are earlier Japanese
-translations, kept because they exist, and they cover part of what their English
-counterparts now say.
+out. Every English document has a Japanese translation beside it (`.ja.md`);
+`README.ja.md`, `src/kafka/README.ja.md` and `STREAM-PROCESSING-LAB.ja.md` come
+from an earlier revision and cover part of what their English counterparts now
+say, the rest were translated from the current text.
 
 ## What was verified
 
