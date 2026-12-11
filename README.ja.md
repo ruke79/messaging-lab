@@ -23,10 +23,12 @@ Kafkaの3〜12章と、Kafka Streams / ksqlDBの本の2〜12章について、�
 [OpenTelemetry デモ](https://github.com/open-telemetry/opentelemetry-demo)の実際の
 `orders` トピックに対して実習したものです。
 
-`ruke79/kafka` リポジトリの `claude/kafka-guide-demo-apply-20tyvr` ブランチから抽出しました。
-そのブランチは、デモ全体をフォークしてこれらの変更を全体に適用したものであり、このディレクトリには
-Kafkaに関連する部分のみを格納しています — 新しく取得したデモをチェックアウトした上に、そのまま重ねられる
-形式になっています。
+これはデモのフォークではありません。この作業そのものに当たる部分 — 上流に存在しないファイルと、
+デモ自身のファイルに対する1つのパッチ — だけを収めているので、適用は誰かのデモの複製からではなく、
+自分で選んだ上流のコミットから始められます。
+
+同じ問いをRabbitMQで扱ったもの — 同じ注文ドメインをRabbitMQで組んだもの — は、このリポジトリの
+[`main`](../../tree/main) ブランチにあります。2つのブランチは履歴を共有していません。
 
 ## ここに含まれているもの
 
@@ -72,13 +74,16 @@ integration.patch                この作業中にデモが元々持ってい�
 git clone https://github.com/open-telemetry/opentelemetry-demo.git
 cd opentelemetry-demo
 
-# 独立した断片をコピーして入れる
-cp -r /path/to/demo-kafka-guide/src/kafka ./src/
-cp -r /path/to/demo-kafka-guide/test/kafka-reliability ./test/
-cp /path/to/demo-kafka-guide/compose.kafka-*.yaml ./
+# 独立した断片をコピーして入れる。-a はスクリプトの実行権限を保ち、
+# 末尾の /. はデモに既にあるディレクトリへ統合します
+cp -a /path/to/bundle/src/.   ./src/
+cp -a /path/to/bundle/test/.  ./test/
+cp -a /path/to/bundle/tools/. ./tools/
+cp -a /path/to/bundle/compose.*.yaml ./
 
-# 統合変更を適用する
-git apply /path/to/demo-kafka-guide/integration.patch
+# デモ自身のファイルへの変更。--check を必ず先に
+git apply --check /path/to/bundle/integration.patch
+git apply /path/to/bundle/integration.patch
 
 # 何を実行するか読む
 cat src/kafka/README.md
@@ -89,12 +94,10 @@ cat src/kafka/STREAM-PROCESSING-LAB.md
 `git apply --check integration.patch` を試してみてください — このパッチは追跡しているブランチではなく、
 一つのコミットのスナップショットです。
 
-## オリジナルの場所
+## 基準にした上流のコミット
 
-オリジナルブランチはデモ全体をフォークしたものですが、ここにそのまま移したわけではありません
-（frontend、cart、その他 Kafka の作業が一切及んでいないすべてのサービス）。これらを切り出した正確な
-コミットが必要な場合や、パッチではなく適用されて動作している状態を確認したい場合は、以下を参照してください：
-
-```text
-https://github.com/ruke79/kafka/tree/claude/kafka-guide-demo-apply-20tyvr
-```
+パッチは上流のコミット
+[`734e9585`](https://github.com/open-telemetry/opentelemetry-demo/commit/734e958588d593ec5fb0ac68914df25ab3fb93eb)
+(2026-07-27) に対して作成しました。追跡しているブランチではなく一つのコミットのスナップショットなので、
+より新しいチェックアウトに当てられるかどうかは `--check` が教えてくれます。当たらない場合は
+`git checkout 734e9585` で当たるツリーになり、ラボはそれより新しいものに依存していません。

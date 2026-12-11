@@ -29,6 +29,12 @@ new files, plus one patch for the demo's own files — so applying it starts fro
 whatever upstream commit you choose rather than from somebody else's copy of the
 whole demo.
 
+The RabbitMQ side of the same question — the same order domain, built on
+RabbitMQ instead, so the interesting differences land in the messaging — is the
+[`main`](../../tree/main) branch of this repository. The two branches share no
+history: this one applies onto a checkout of the OpenTelemetry demo, and that
+one is a project of its own.
+
 ## What's here
 
 ```text
