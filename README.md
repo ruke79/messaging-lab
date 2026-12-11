@@ -8,6 +8,11 @@ domain is deliberately the same one the OpenTelemetry demo uses — an order is
 placed, several independent services react to it — so the interesting
 differences are all in the messaging, not the business logic.
 
+The Kafka side of the same question is the
+[`kafka-demo-test`](../../tree/kafka-demo-test) branch of this repository: the
+same order domain on Kafka, packaged to apply onto a checkout of the
+OpenTelemetry demo. The two branches share no history.
+
 ```text
    POST /orders
         │
