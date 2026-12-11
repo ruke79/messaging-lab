@@ -1,5 +1,10 @@
 <!-- Copyright The OpenTelemetry Authors -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- markdownlint-disable MD013 -->
+<!-- Line length is off for this file only. The English original wraps
+     at 80 columns, which works because English breaks at spaces.
+     Japanese prose has none, so wrapping it mechanically would put
+     the breaks mid-phrase. -->
 
 # レプリケーション・ラボ — このトピックにはいくつのレプリカが必要ですか？
 
