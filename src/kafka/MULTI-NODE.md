@@ -106,22 +106,42 @@ or firewalld, because Docker's iptables chain runs first. Bind 9092 and 9093 to
 the private address and filter with security groups or VPC rules, which live
 **outside** the host.
 
-## What is not wired yet — the demo's three clients
+## The demo's three clients
 
-The brokers now require SASL_SSL, so what can talk to this cluster today is the
-**CLI and the lab tooling** (`kafka-admin.sh`, `multinode.sh`). The demo's
-`checkout`, `accounting` and `fraud-detection` know SASL but not TLS. Each needs
-one thing:
+The brokers require SASL_SSL, and all three of the demo's Kafka clients speak it.
+Credentials were never the hard part; trust was. Each client verifies the broker
+against its platform's roots by default, and nothing in a stock JDK or libcrypto
+has heard of the CA `multinode-certs.sh` generates, so each is handed that CA
+here -- in the shape its library reads:
 
-| Service | Client | What it still needs |
+| Service | Client | What it is given |
 | --- | --- | --- |
-| `checkout` | Sarama (Go) | a `tls.Config` holding the CA, and SASL_SSL |
-| `accounting` | Confluent .NET | `SslCaLocation`, `SecurityProtocol=SaslSsl` |
-| `fraud-detection` | Kafka Java | `ssl.truststore.location` and its password |
+| `checkout` | Sarama (Go) | `KAFKA_TLS_CA_LOCATION`, read into a `tls.Config` |
+| `accounting` | Confluent .NET | `KAFKA_TLS_CA_LOCATION`, passed as `ssl.ca.location` |
+| `fraud-detection` | Kafka Java | `KAFKA_TRUSTSTORE` and `KAFKA_SSL_STORE_PASSWORD` |
 
-So there are two choices: leave the demo's services on a single-host broker and
-use the multi-node cluster from the CLI and the labs, or wire TLS into the three
-clients. The second is left as separate work.
+`multinode-certs.sh` writes both shapes into each `node<N>/` directory -- `ca-cert`
+for the first two, `truststore.jks` for the third -- so one read-only mount serves
+all three. Name no CA and each client keeps its platform roots, which is what the
+single-host demo wants.
+
+[`compose.kafka-multinode-clients.yaml`](../../compose.kafka-multinode-clients.yaml)
+is the overlay that applies it. Without it the cluster is still usable from the
+CLI and the labs, and the demo's services keep talking to whatever broker their
+bootstrap names:
+
+```shell
+docker compose --env-file .env --env-file .env.node \
+    -f compose.yaml -f compose.full.yaml \
+    -f compose.kafka-multinode.yaml -f compose.kafka-multinode-clients.yaml \
+    up -d kafka checkout accounting fraud-detection
+```
+
+The clients dial the advertised names, not container names: these brokers are on
+other machines and the compose network does not reach them.
+`KAFKA_CLUSTER_BOOTSTRAP` holds all three, and `multinode-certs.sh` prints it.
+Left unset it falls back to this node's own broker, which works and loses the
+cluster the moment that one broker is the one that stops.
 
 ## What was verified
 
@@ -135,9 +155,12 @@ and was not checked.
 | `KAFKA_CLUSTER_ID` length | 22 characters (the first implementation produced 18, and was fixed) |
 | the compose file | `docker compose config` resolves the ports onto `KAFKA_BIND_IP`, keeps the advertised and bound addresses distinct, and mounts the secrets read-only |
 | script syntax | `sh -n`, and `multinode.sh plan` run for real |
+| the Go client's trust material | `go test ./kafka/` against a `ca-cert` that `multinode-certs.sh` actually produced: it loads as one root, a file that is not PEM is refused, and naming no CA leaves the platform roots alone |
+| the client overlay | `docker compose config` resolves the bootstrap to the three advertised names and mounts the secrets read-only for all three services |
 
 | Not verified | Why |
 | --- | --- |
 | cluster formation, quorum, replication | no Docker |
+| the .NET and Java clients' trust material | neither could be compiled here: dotnet is not installed, and the Java project's dependency resolution needs a Maven version range this network does not serve |
 | the SASL_SSL handshake | same |
 | the Docker paths in `multinode.sh check` and `status` | same |

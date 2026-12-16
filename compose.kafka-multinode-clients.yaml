@@ -1,0 +1,75 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# The demo's own three Kafka clients, pointed at the multi-node cluster.
+#
+# compose.kafka-multinode.yaml runs one broker per machine on SASL_SSL. That
+# listener needs two things of a client: credentials, which compose.kafka-secure.yaml
+# already shows how to give, and trust in whoever answers -- which is the part that
+# does not come from configuration the demo already had. The brokers' certificates
+# come from the CA that src/kafka/multinode-certs.sh generates, and nothing in a
+# stock JDK or a stock libcrypto has heard of it, so each client is handed that CA
+# here.
+#
+# The three clients want it in three shapes, which is why this is three blocks and
+# not one:
+#
+#   checkout          Sarama (Go)      a PEM CA, read into a tls.Config
+#   accounting        librdkafka       a PEM CA, as ssl.ca.location
+#   fraud-detection   Kafka Java       a JKS truststore, with its password
+#
+# multinode-certs.sh writes both shapes into the same directory, so one mount per
+# service serves all three.
+#
+# Usage, from the repository root, on a node that is already running a broker:
+#   docker compose --env-file .env --env-file .env.node \
+#       -f compose.yaml -f compose.full.yaml \
+#       -f compose.kafka-multinode.yaml -f compose.kafka-multinode-clients.yaml \
+#       up -d kafka checkout accounting fraud-detection
+#
+# See src/kafka/MULTI-NODE.md. Without this overlay the cluster is still usable --
+# from the CLI and the labs -- and the demo's services keep talking to whatever
+# broker their bootstrap names.
+
+x-multinode-client-secrets: &multinode-client-secrets
+  # Read-only, and the same directory the broker mounts: the clients need the CA and
+  # the truststore out of it, never the keystore, which is this node's identity.
+  - ${KAFKA_SSL_DIR:-./secrets/kafka-multinode/node}${KAFKA_NODE_ID}:/etc/kafka/secrets:ro
+
+services:
+  checkout:
+    environment:
+      # Every client dials the advertised names, not the container names: these
+      # brokers are on other machines and the compose network does not reach them.
+      # KAFKA_CLUSTER_BOOTSTRAP holds all three, comma separated; the fallback is
+      # this node's own broker, which works but loses the cluster the moment that
+      # one broker is the one that stops. multinode-certs.sh prints the full list.
+      - KAFKA_ADDR=${KAFKA_CLUSTER_BOOTSTRAP:-${KAFKA_NODE_HOST}:9092}
+      - KAFKA_SASL_MECHANISM=PLAIN
+      - KAFKA_SASL_USERNAME=checkout
+      - KAFKA_SASL_PASSWORD=${KAFKA_CHECKOUT_PASSWORD:-checkout-secret}
+      - KAFKA_TLS_ENABLED=true
+      - KAFKA_TLS_CA_LOCATION=/etc/kafka/secrets/ca-cert
+    volumes: *multinode-client-secrets
+
+  accounting:
+    environment:
+      - KAFKA_ADDR=${KAFKA_CLUSTER_BOOTSTRAP:-${KAFKA_NODE_HOST}:9092}
+      - KAFKA_SASL_MECHANISM=PLAIN
+      - KAFKA_SASL_USERNAME=accounting
+      - KAFKA_SASL_PASSWORD=${KAFKA_ACCOUNTING_PASSWORD:-accounting-secret}
+      - KAFKA_TLS_ENABLED=true
+      - KAFKA_TLS_CA_LOCATION=/etc/kafka/secrets/ca-cert
+    volumes: *multinode-client-secrets
+
+  fraud-detection:
+    environment:
+      - KAFKA_ADDR=${KAFKA_CLUSTER_BOOTSTRAP:-${KAFKA_NODE_HOST}:9092}
+      - KAFKA_SASL_MECHANISM=PLAIN
+      - KAFKA_SASL_USERNAME=frauddetection
+      - KAFKA_SASL_PASSWORD=${KAFKA_FRAUD_PASSWORD:-fraud-secret}
+      - KAFKA_TLS_ENABLED=true
+      # The Java client reads a keystore, not a PEM file, so this one differs.
+      - KAFKA_TRUSTSTORE=/etc/kafka/secrets/truststore.jks
+      - KAFKA_SSL_STORE_PASSWORD=${KAFKA_SSL_STORE_PASSWORD}
+    volumes: *multinode-client-secrets

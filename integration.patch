@@ -1,5 +1,5 @@
 diff --git a/.env b/.env
-index 156adcac..521646f2 100644
+index 156adca..521646f 100644
 --- a/.env
 +++ b/.env
 @@ -3,6 +3,19 @@ IMAGE_VERSION=3.0.0
@@ -84,7 +84,7 @@ index 156adcac..521646f2 100644
  PROMETHEUS_ADDR=${PROMETHEUS_HOST}:${PROMETHEUS_PORT}
  
 diff --git a/.env.override b/.env.override
-index 2dfb0710..e69de29b 100644
+index 2dfb071..e69de29 100644
 --- a/.env.override
 +++ b/.env.override
 @@ -1,12 +0,0 @@
@@ -101,7 +101,7 @@ index 2dfb0710..e69de29b 100644
 -#LLM_MODEL=gpt-4o-mini
 -#OPENAI_API_KEY=<replace with API key>
 diff --git a/.gitignore b/.gitignore
-index 5afbbde4..793c78b2 100644
+index 5afbbde..793c78b 100644
 --- a/.gitignore
 +++ b/.gitignore
 @@ -58,3 +58,10 @@ src/frontend/cypress/screenshots
@@ -116,7 +116,7 @@ index 5afbbde4..793c78b2 100644
 +# src/kafka/multinode-certs.sh; a copy in a commit is a copy on everyone.
 +secrets/
 diff --git a/.markdownlint.yaml b/.markdownlint.yaml
-index 1ec041d1..cce25ff8 100644
+index 1ec041d..cce25ff 100644
 --- a/.markdownlint.yaml
 +++ b/.markdownlint.yaml
 @@ -8,3 +8,10 @@ default: true
@@ -131,7 +131,7 @@ index 1ec041d1..cce25ff8 100644
 +MD024:
 +  siblings_only: true
 diff --git a/Makefile b/Makefile
-index acab9427..7f756edd 100644
+index acab942..7f756ed 100644
 --- a/Makefile
 +++ b/Makefile
 @@ -20,6 +20,8 @@ DOCKER_COMPOSE_ENV=--env-file .env --env-file .env.override
@@ -360,7 +360,7 @@ index acab9427..7f756edd 100644
  	@echo "OpenTelemetry Demo is stopped."
  
 diff --git a/compose.agent.yaml b/compose.agent.yaml
-index df40f6b1..ce6964c0 100644
+index df40f6b..ce6964c 100644
 --- a/compose.agent.yaml
 +++ b/compose.agent.yaml
 @@ -25,7 +25,7 @@ services:
@@ -391,7 +391,7 @@ index df40f6b1..ce6964c0 100644
        - AGENT_PORT
        - AGENT_ENDPOINT
 diff --git a/compose.extras.yaml b/compose.extras.yaml
-index 06e72acd..c278f270 100644
+index 06e72ac..c278f27 100644
 --- a/compose.extras.yaml
 +++ b/compose.extras.yaml
 @@ -24,3 +24,11 @@
@@ -407,7 +407,7 @@ index 06e72acd..c278f270 100644
 +# demo does not start at all. See src/kafka/README.en.md, "When a restart empties
 +# the broker".
 diff --git a/compose.full.yaml b/compose.full.yaml
-index 1e99c194..7200102e 100644
+index 1e99c19..7200102 100644
 --- a/compose.full.yaml
 +++ b/compose.full.yaml
 @@ -20,11 +20,24 @@ services:
@@ -548,7 +548,7 @@ index 1e99c194..7200102e 100644
        kafka:
          condition: service_healthy
 diff --git a/compose.observability.yaml b/compose.observability.yaml
-index f5e8d461..f198017d 100644
+index f5e8d46..f198017 100644
 --- a/compose.observability.yaml
 +++ b/compose.observability.yaml
 @@ -21,8 +21,8 @@ services:
@@ -621,7 +621,7 @@ index f5e8d461..f198017d 100644
        test: curl -s http://localhost:9200/_cluster/health | grep -E '"status":"(green|yellow)"'
        start_period: 10s
 diff --git a/compose.profiling.yaml b/compose.profiling.yaml
-index d287a0c0..fb5ab4ae 100644
+index d287a0c..fb5ab4a 100644
 --- a/compose.profiling.yaml
 +++ b/compose.profiling.yaml
 @@ -32,6 +32,6 @@ services:
@@ -633,7 +633,7 @@ index d287a0c0..fb5ab4ae 100644
      environment:
        - BASE_PATH=/profiles
 diff --git a/compose.yaml b/compose.yaml
-index 9336f8ee..a2b671e9 100644
+index 9336f8e..a2b671e 100644
 --- a/compose.yaml
 +++ b/compose.yaml
 @@ -45,8 +45,8 @@ services:
@@ -899,7 +899,7 @@ index 9336f8ee..a2b671e9 100644
      environment:
        - AD_PROMETHEUS_PORT
 diff --git a/src/accounting/Consumer.cs b/src/accounting/Consumer.cs
-index a8921874..3a166289 100644
+index a892187..751fcc1 100644
 --- a/src/accounting/Consumer.cs
 +++ b/src/accounting/Consumer.cs
 @@ -8,6 +8,7 @@ using Npgsql;
@@ -1035,7 +1035,7 @@ index a8921874..3a166289 100644
              }
  
              using var dbContext = new DBContext();
-@@ -128,34 +203,138 @@ internal class Consumer : BackgroundService
+@@ -128,34 +203,159 @@ internal class Consumer : BackgroundService
              };
              dbContext.Add(shipping);
              dbContext.SaveChanges();
@@ -1056,9 +1056,9 @@ index a8921874..3a166289 100644
 -            Log.OrderParsingFailed(_logger, ex);
 +            Log.OrderDeadLettered(_logger, ex, DeadLetterTopicName);
 +            return Outcome.DeadLetter;
-+        }
-+    }
-+
+         }
+     }
+ 
 +    // Npgsql marks the failures that a reconnect or a restarted database can fix.
 +    // EF Core wraps them twice on the way up -- in a DbUpdateException, then in
 +    // the InvalidOperationException that recommends an execution strategy -- so
@@ -1072,7 +1072,7 @@ index a8921874..3a166289 100644
 +            {
 +                return true;
 +            }
-         }
++        }
 +
 +        return false;
 +    }
@@ -1082,8 +1082,8 @@ index a8921874..3a166289 100644
 +        Processed,
 +        Retry,
 +        DeadLetter
-     }
- 
++    }
++
      private static IConsumer<string, byte[]> BuildConsumer(string servers)
      {
 +        // The defaults are the reliable configuration src/kafka/README.md describes.
@@ -1164,11 +1164,32 @@ index a8921874..3a166289 100644
 +        config.SaslPassword = Environment.GetEnvironmentVariable("KAFKA_SASL_PASSWORD");
 +        // Encryption is a separate decision from authentication: without TLS these
 +        // credentials cross the network in the clear.
-+        config.SecurityProtocol =
-+            string.Equals(Environment.GetEnvironmentVariable("KAFKA_TLS_ENABLED"), "true",
-+                StringComparison.OrdinalIgnoreCase)
-+                ? SecurityProtocol.SaslSsl
-+                : SecurityProtocol.SaslPlaintext;
++        var tls = string.Equals(Environment.GetEnvironmentVariable("KAFKA_TLS_ENABLED"), "true",
++            StringComparison.OrdinalIgnoreCase);
++        config.SecurityProtocol = tls ? SecurityProtocol.SaslSsl : SecurityProtocol.SaslPlaintext;
++        if (!tls)
++        {
++            return;
++        }
++
++        // Turning TLS on is not the same as trusting the broker. With no CA named here
++        // librdkafka verifies against the system roots, which suits a broker holding a
++        // certificate from a public CA and not the multi-node cluster, whose
++        // certificates come from the CA that src/kafka/multinode-certs.sh generates.
++        // Against that cluster the handshake fails for an unknown authority, which
++        // librdkafka reports as a broker transport failure rather than as a trust
++        // problem -- so the CA goes in explicitly when there is one.
++        var ca = Environment.GetEnvironmentVariable("KAFKA_TLS_CA_LOCATION");
++        if (!string.IsNullOrEmpty(ca))
++        {
++            if (!File.Exists(ca))
++            {
++                throw new InvalidOperationException(
++                    $"KAFKA_TLS_CA_LOCATION is '{ca}', which does not exist. " +
++                    "multinode-certs.sh writes the CA certificate as ca-cert.");
++            }
++            config.SslCaLocation = ca;
++        }
 +    }
 +
      public override void Dispose()
@@ -1178,7 +1199,7 @@ index a8921874..3a166289 100644
          base.Dispose();
      }
 diff --git a/src/accounting/Log.cs b/src/accounting/Log.cs
-index 5202fa96..3d2c5e96 100644
+index 5202fa9..3d2c5e9 100644
 --- a/src/accounting/Log.cs
 +++ b/src/accounting/Log.cs
 @@ -43,5 +43,23 @@ namespace Accounting
@@ -1206,7 +1227,7 @@ index 5202fa96..3d2c5e96 100644
      }
  }
 diff --git a/src/checkout/kafka/producer.go b/src/checkout/kafka/producer.go
-index 4f99d359..e4e65067 100644
+index 4f99d35..e4e6506 100644
 --- a/src/checkout/kafka/producer.go
 +++ b/src/checkout/kafka/producer.go
 @@ -6,20 +6,23 @@ import (
@@ -1352,7 +1373,7 @@ index 4f99d359..e4e65067 100644
 +	return sarama.NewAsyncProducer(brokers, saramaConfig)
  }
 diff --git a/src/checkout/main.go b/src/checkout/main.go
-index 7312c127..2601cf45 100644
+index 7312c12..2601cf4 100644
 --- a/src/checkout/main.go
 +++ b/src/checkout/main.go
 @@ -14,6 +14,7 @@ import (
@@ -1492,7 +1513,7 @@ index 7312c127..2601cf45 100644
  		}
  		logger.Info(fmt.Sprintf("Done with #%d messages for overload simulation.", ffValue))
 diff --git a/src/fraud-detection/build.gradle.kts b/src/fraud-detection/build.gradle.kts
-index fa78f723..e03ff4fe 100644
+index fa78f72..e03ff4f 100644
 --- a/src/fraud-detection/build.gradle.kts
 +++ b/src/fraud-detection/build.gradle.kts
 @@ -47,6 +47,13 @@ dependencies {
@@ -1510,10 +1531,10 @@ index fa78f723..e03ff4fe 100644
      implementation("dev.openfeature:sdk:1.21.0")
      implementation("dev.openfeature.contrib.providers:flagd:0.14.0")
 diff --git a/src/fraud-detection/src/main/kotlin/frauddetection/main.kt b/src/fraud-detection/src/main/kotlin/frauddetection/main.kt
-index 3d8e72fe..1a0e29a3 100644
+index 3d8e72f..3bf4231 100644
 --- a/src/fraud-detection/src/main/kotlin/frauddetection/main.kt
 +++ b/src/fraud-detection/src/main/kotlin/frauddetection/main.kt
-@@ -5,14 +5,28 @@
+@@ -5,14 +5,29 @@
  
  package frauddetection
  
@@ -1539,11 +1560,12 @@ index 3d8e72fe..1a0e29a3 100644
  import org.apache.logging.log4j.Logger
  import oteldemo.Demo.*
 -import java.time.Duration.ofMillis
++import java.io.File
 +import java.time.Duration.ofSeconds
  import java.util.*
  import kotlin.system.exitProcess
  import dev.openfeature.contrib.providers.flagd.FlagdOptions
-@@ -24,6 +38,7 @@ import dev.openfeature.sdk.Value
+@@ -24,6 +39,7 @@ import dev.openfeature.sdk.Value
  import dev.openfeature.sdk.OpenFeatureAPI
  
  val topic: String = System.getenv("KAFKA_TOPIC") ?: "orders"
@@ -1551,7 +1573,7 @@ index 3d8e72fe..1a0e29a3 100644
  const val groupID = "fraud-detection"
  
  private val logger: Logger = LogManager.getLogger(groupID)
-@@ -39,42 +54,146 @@ fun main() {
+@@ -39,42 +55,146 @@ fun main() {
      props[KEY_DESERIALIZER_CLASS_CONFIG] = StringDeserializer::class.java.name
      props[VALUE_DESERIALIZER_CLASS_CONFIG] = ByteArrayDeserializer::class.java.name
      props[GROUP_ID_CONFIG] = groupID
@@ -1707,7 +1729,7 @@ index 3d8e72fe..1a0e29a3 100644
  /**
  * Retrieves the status of a feature flag from the Feature Flag service.
  *
-@@ -92,3 +211,38 @@ fun getFeatureFlagValue(ff: String): Int {
+@@ -92,3 +212,51 @@ fun getFeatureFlagValue(ff: String): Int {
      val intValue = client.getIntegerValue(ff, 0)
      return intValue
  }
@@ -1739,15 +1761,28 @@ index 3d8e72fe..1a0e29a3 100644
 +        "$loginModule required username=\"$username\" password=\"$password\";"
 +    // Encryption is a separate decision from authentication: without TLS these
 +    // credentials cross the network in the clear.
-+    props["security.protocol"] =
-+        if (System.getenv("KAFKA_TLS_ENABLED").equals("true", ignoreCase = true)) {
-+            "SASL_SSL"
-+        } else {
-+            "SASL_PLAINTEXT"
-+        }
++    val tls = System.getenv("KAFKA_TLS_ENABLED").equals("true", ignoreCase = true)
++    props["security.protocol"] = if (tls) "SASL_SSL" else "SASL_PLAINTEXT"
++    if (!tls) return
++
++    // Turning TLS on is not the same as trusting the broker. With no truststore named
++    // here the client verifies against the JDK's cacerts, which suits a broker holding
++    // a certificate from a public CA and not the multi-node cluster, whose certificates
++    // come from the CA that src/kafka/multinode-certs.sh generates. Against that
++    // cluster the handshake then fails for an unknown authority, and Kafka reports it
++    // the same way it reports a SAN that does not match the address dialled: as a
++    // handshake failure, never as a trust problem.
++    val truststore = System.getenv("KAFKA_TRUSTSTORE") ?: return
++    require(File(truststore).canRead()) {
++        "KAFKA_TRUSTSTORE is \"$truststore\", which cannot be read. " +
++            "multinode-certs.sh writes the one to use as truststore.jks."
++    }
++    props["ssl.truststore.location"] = truststore
++    props["ssl.truststore.password"] =
++        System.getenv("KAFKA_SSL_STORE_PASSWORD") ?: "kafka-store-secret"
 +}
 diff --git a/src/fraud-detection/src/main/resources/log4j2.xml b/src/fraud-detection/src/main/resources/log4j2.xml
-index db5cb39e..d7769ea2 100644
+index db5cb39..d7769ea 100644
 --- a/src/fraud-detection/src/main/resources/log4j2.xml
 +++ b/src/fraud-detection/src/main/resources/log4j2.xml
 @@ -11,6 +11,13 @@ SPDX-License-Identifier: Apache-2.0
@@ -1765,7 +1800,7 @@ index db5cb39e..d7769ea2 100644
              <AppenderRef ref="STDOUT"/>
          </Root>
 diff --git a/src/grafana/provisioning/datasources/default.yaml b/src/grafana/provisioning/datasources/default.yaml
-index b8d65e4c..c13041b5 100644
+index b8d65e4..c13041b 100644
 --- a/src/grafana/provisioning/datasources/default.yaml
 +++ b/src/grafana/provisioning/datasources/default.yaml
 @@ -18,10 +18,12 @@ datasources:
@@ -1784,7 +1819,7 @@ index b8d65e4c..c13041b5 100644
            name: trace_id
            urlDisplayLabel: View in Logs (OpenSearch)
 diff --git a/src/kafka/Dockerfile b/src/kafka/Dockerfile
-index f6329c11..7d192156 100644
+index f6329c1..7d19215 100644
 --- a/src/kafka/Dockerfile
 +++ b/src/kafka/Dockerfile
 @@ -7,6 +7,11 @@ FROM apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aec

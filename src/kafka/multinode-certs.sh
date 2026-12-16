@@ -24,6 +24,9 @@
 #   ca-cert ca-key                     the CA, which only this script needs
 #   truststore.jks                     every broker and every client gets this
 #   node<N>/keystore.jks               goes to that node and nowhere else
+#   node<N>/truststore.jks ca-cert     the same trust material in both shapes: a
+#                                      keystore for the Java clients, a PEM for the
+#                                      Go and .NET ones
 #   node<N>/.env.node                  the per-node settings, ready to copy
 #
 # Nothing here is a secret worth protecting in a demo, but the keys are real keys:
@@ -108,6 +111,10 @@ for spec in "$@"; do
 
     rm -f "$dir/broker.csr" "$dir/san.ext" "$dir/broker-signed.pem"
     cp truststore.jks "$dir/truststore.jks"
+    # The CA certificate on its own, beside the truststore, because the demo's Go
+    # and .NET clients read a PEM file and cannot open a JKS. Only the public
+    # certificate goes here -- ca-key stays where only this script can reach it.
+    cp ca-cert "$dir/ca-cert"
 
     cat > "$dir/.env.node" <<ENV
 # Node $id of the Kafka cluster. Copy this to .env.node beside the repository on
@@ -131,4 +138,8 @@ KAFKA_QUORUM_VOTERS=$(for s in "$@"; do printf '%s@%s:9093,' "$(printf '%s' "$s"
 
 Cluster id, the same on every node, generated once:
 KAFKA_CLUSTER_ID=$(head -c 16 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=')
+
+Bootstrap list for the demo's own clients, if you run them against this cluster
+with compose.kafka-multinode-clients.yaml -- the same on every node:
+KAFKA_CLUSTER_BOOTSTRAP=$(for s in "$@"; do printf '%s:9092,' "$(printf '%s' "$s" | cut -d: -f2)"; done | sed 's/,$//')
 NOTE

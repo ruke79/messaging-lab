@@ -4,6 +4,8 @@
 package kafka
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"os"
 	"strings"
@@ -47,6 +49,32 @@ func applySASL(config *sarama.Config) error {
 	// credentials cross the network in the clear, which is why SASL_PLAINTEXT belongs
 	// in a demo and SASL_SSL belongs everywhere else.
 	config.Net.TLS.Enable = strings.EqualFold(os.Getenv("KAFKA_TLS_ENABLED"), "true")
+	if !config.Net.TLS.Enable {
+		return nil
+	}
+
+	// Enabling TLS is not the same as trusting the broker. Without a CA here Sarama
+	// verifies against the system roots, which is right for a broker holding a
+	// certificate from a public CA and wrong for the multi-node cluster, whose
+	// certificates come from the CA that src/kafka/multinode-certs.sh generates.
+	// Against that cluster the handshake then fails for an unknown authority --
+	// reported as a connection error, never as a trust problem.
+	caPath := os.Getenv("KAFKA_TLS_CA_LOCATION")
+	if caPath == "" {
+		return nil
+	}
+	ca, err := os.ReadFile(caPath)
+	if err != nil {
+		return fmt.Errorf("KAFKA_TLS_CA_LOCATION is %q: %w", caPath, err)
+	}
+	pool := x509.NewCertPool()
+	// AppendCertsFromPEM reports only whether it found anything, so a file that is
+	// the wrong kind -- a DER certificate, a private key, the keystore -- is silently
+	// an empty pool and every connection fails verification. Say so here instead.
+	if !pool.AppendCertsFromPEM(ca) {
+		return fmt.Errorf("KAFKA_TLS_CA_LOCATION %q holds no PEM certificate; multinode-certs.sh writes one as ca-cert", caPath)
+	}
+	config.Net.TLS.Config = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
 
 	return nil
 }
