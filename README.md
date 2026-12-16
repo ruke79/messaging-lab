@@ -14,9 +14,9 @@
 > [STREAM-PROCESSING-LAB](src/kafka/STREAM-PROCESSING-LAB.ja.md) ·
 > [METRICS-MANUAL](src/kafka/METRICS-MANUAL.ja.md) ·
 > [tools/grafana-shared](tools/grafana-shared/README.ja.md).
-> `README.ja.md`, `src/kafka/README.ja.md` and `STREAM-PROCESSING-LAB.ja.md` were
-> made from an earlier revision of this bundle, so where they differ the English
-> file is current; the others are translations of the current text.
+> `src/kafka/README.ja.md` and `STREAM-PROCESSING-LAB.ja.md` were made from an
+> earlier revision of this bundle, so where they differ the English file is
+> current; the others are translations of the current text.
 
 Kafka worked through against the
 [OpenTelemetry demo](https://github.com/open-telemetry/opentelemetry-demo)'s own
@@ -40,6 +40,7 @@ one is a project of its own.
 ```text
 compose.kafka-cluster.yaml           three brokers, rack aware, RF=3
 compose.kafka-multinode.yaml         one broker per machine: real addresses, SASL_SSL
+compose.kafka-multinode-clients.yaml the demo's own services against that cluster
 compose.kafka-replication.yaml       replication factor vs min.insync.replicas
 compose.kafka-transactions.yaml      the transactions lab
 compose.kafka-consumer.yaml          the multi-threaded consumer lab
@@ -134,9 +135,9 @@ says so, and the book is where the explanation belongs.
 **The Korean documents.** These docs were written with Korean as the default and
 English alongside. Here English is the default and the Korean versions are left
 out. Every English document has a Japanese translation beside it (`.ja.md`);
-`README.ja.md`, `src/kafka/README.ja.md` and `STREAM-PROCESSING-LAB.ja.md` come
-from an earlier revision and cover part of what their English counterparts now
-say, the rest were translated from the current text.
+`src/kafka/README.ja.md` and `STREAM-PROCESSING-LAB.ja.md` come from an earlier
+revision and cover part of what their English counterparts now say, the rest
+were translated from the current text.
 
 ## What was verified
 
